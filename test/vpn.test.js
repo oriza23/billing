@@ -67,11 +67,13 @@ test('script bundle: WireGuard hanya v7, SSTP/OpenVPN/CHR punya v6 dan v7 dengan
   const ovpn = cfg.openvpnScriptBundle(ovpnServer, ovpnPeer);
   assert.notEqual(ovpn.script_v6, ovpn.script_v7);
   assert.equal(ovpn.script, ovpn.script_v7);
-  assert.doesNotMatch(ovpn.script_v6, /protocol=/);
-  assert.match(ovpn.script_v6, /cipher=aes256 auth=sha1/);
-  assert.doesNotMatch(ovpn.script_v6, /cipher=aes256-cbc/);
+  // protocol=tcp ada di kedua versi, tetapi dibungkus :do/on-error agar v6 yang tidak mengenalnya
+  // hanya melewatinya (bukan menggagalkan seluruh baris set).
+  assert.match(ovpn.script_v6, /:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] protocol=tcp\} on-error=\{\}/);
+  assert.match(ovpn.script_v6, /cipher=aes256\} on-error=\{/);
+  assert.match(ovpn.script_v6, /cipher=aes256\} on-error=\{:do \{/);
   assert.match(ovpn.script_v7, /protocol=tcp/);
-  assert.match(ovpn.script_v7, /cipher=aes256-cbc auth=sha1/);
+  assert.match(ovpn.script_v7, /cipher=aes256-cbc\} on-error=\{:do \{/);
 
   const chr = cfg.chrScriptBundle({ name: 'CHR A', radiusAddress: '10.210.0.2', secret: 'Abcd1234SecretValue1234', nasIp: '10.210.0.5' });
   assert.equal(chr.script_v6, chr.script_v7);
@@ -1794,12 +1796,22 @@ test('openvpn server: conf ROS v6, IP statis, script, dan rahasia tidak masuk da
   const scriptV7 = cfg.renderOvpnMikrotikScript(server, peerRow, 'v7');
   // Script idempoten: `add` hanya bila interface belum ada (disabled=yes), lalu diset, lalu di-enable.
   assert.match(scriptV6, /^:if \(\[:len \[\/interface ovpn-client find name=ovpn-raniah\]\] = 0\) do=\{\/interface ovpn-client add name=ovpn-raniah connect-to=vpn\.contoh\.net disabled=yes\}$/m);
-  assert.match(scriptV6, /mode=ip user=nas-kantor password=Rahasia123 cipher=aes256 auth=sha1 add-default-route=no certificate=none verify-server-certificate=no/);
-  assert.doesNotMatch(scriptV6, /protocol=/);
-  assert.match(scriptV7, /port=1194 protocol=tcp mode=ip user=nas-kantor password=Rahasia123 cipher=aes256-cbc auth=sha1 add-default-route=no certificate=none verify-server-certificate=no/);
-  assert.match(scriptV7, /^\/interface ovpn-client enable \[find name=ovpn-raniah\]$/m);
-  // Menempel ulang tidak boleh memanggil `add` dua kali (penyebab "already have").
-  assert.equal(scriptV7.match(/ovpn-client add/g).length, 1);
+  // Parameter dasar ada di baris set pertama, tanpa parameter yang berbeda antar versi.
+  for (const text of [scriptV6, scriptV7]) {
+    assert.match(text, /^\/interface ovpn-client set \[find name=ovpn-raniah\] connect-to=vpn\.contoh\.net port=1194 user=nas-kantor password=Rahasia123 add-default-route=no comment="Auto by Billing"$/m);
+    assert.equal(/set \[find name=ovpn-raniah\] connect-to=[^\n]*(protocol|cipher)=/.test(text), false);
+    assert.match(text, /^\/interface ovpn-client enable \[find name=ovpn-raniah\]$/m);
+    // Parameter yang namanya bisa tidak dikenal versi lain dibungkus :do/on-error.
+    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] protocol=tcp\} on-error=\{\}$/m);
+    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] mode=ip\} on-error=\{\}$/m);
+    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] verify-server-certificate=no\} on-error=\{\}$/m);
+    // Menempel ulang tidak boleh memanggil `add` dua kali (penyebab "already have").
+    assert.equal(text.match(/ovpn-client add/g).length, 1);
+  }
+  // Cipher versi yang dipilih didahulukan, versi lain jadi cadangan.
+  assert.match(scriptV7, /cipher=aes256-cbc\} on-error=\{:\/\/?interface|^\S*.*cipher=aes256-cbc\} on-error=\{/m);
+  assert.match(scriptV7, /cipher=aes256-cbc\} on-error=\{:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] cipher=aes256\} on-error=\{\}\}/);
+  assert.match(scriptV6, /cipher=aes256\} on-error=\{:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] cipher=aes256-cbc\} on-error=\{\}\}/);
   const script = scriptV7;
   assert.match(script, /\/ip route add dst-address=10\.221\.0\.0\/24 gateway=ovpn-raniah/);
   assert.match(script, /comment="Auto by Billing"/);

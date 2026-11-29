@@ -2018,22 +2018,30 @@ function renderOvpnMikrotikScript(server, peer, rosVersion = 'v7') {
   const iface = 'ovpn-raniah';
   const peerIp = String(peer.address || '').split('/')[0];
   const version = rosVersion === 'v6' ? 'v6' : 'v7';
-  // Parameter profil diset terpisah (bukan di baris add). Menempel ulang skrip jadi aman:
-  // bila interface ovpn-raniah sudah ada, `add` tidak dipanggil lagi sehingga tidak gagal
-  // "already have", dan interface yang tertinggal nonaktif tetap dihidupkan kembali.
-  const profile = version === 'v6'
-    ? `mode=ip user=${checked.username} password=${checked.password} cipher=aes256 auth=sha1`
-    : `protocol=tcp mode=ip user=${checked.username} password=${checked.password} cipher=aes256-cbc auth=sha1`;
+  const cipher = version === 'v6' ? 'aes256' : 'aes256-cbc';
+  const fallback = version === 'v6' ? 'aes256-cbc' : 'aes256';
+  const target = `[find name=${iface}]`;
+  // Satu perintah `set` dengan banyak parameter gagal TOTAL bila satu nama parameter tidak ada di
+  // versi RouterOS itu (mis. protocol/verify-server-certificate di v6), sehingga connect-to ikut
+  // tidak terpasang dan interface berhenti di status "connecting" tanpa mengirim paket.
+  // Karena itu parameter dipisah: dasar (pasti ada) dulu, lalu yang berbeda antar versi dibungkus
+  // :do/on-error supaya yang tidak dikenal hanya dilewati.
   return [
     `# RANIAH OpenVPN client untuk ${checked.name} (RouterOS ${version})`,
     `:if ([:len [/interface ovpn-client find name=${iface}]] = 0) do={/interface ovpn-client add name=${iface} connect-to=${cfg.public_endpoint} disabled=yes}`,
-    `/interface ovpn-client set [find name=${iface}] connect-to=${cfg.public_endpoint} port=${cfg.listen_port} ${profile} add-default-route=no certificate=none verify-server-certificate=no comment="Auto by Billing"`,
-    `/interface ovpn-client enable [find name=${iface}]`,
+    `/interface ovpn-client set ${target} connect-to=${cfg.public_endpoint} port=${cfg.listen_port} user=${checked.username} password=${checked.password} add-default-route=no comment="Auto by Billing"`,
+    `:do {/interface ovpn-client set ${target} protocol=tcp} on-error={}`,
+    `:do {/interface ovpn-client set ${target} mode=ip} on-error={}`,
+    `:do {/interface ovpn-client set ${target} cipher=${cipher}} on-error={:do {/interface ovpn-client set ${target} cipher=${fallback}} on-error={}}`,
+    `:do {/interface ovpn-client set ${target} auth=sha1} on-error={}`,
+    `:do {/interface ovpn-client set ${target} certificate=none} on-error={}`,
+    `:do {/interface ovpn-client set ${target} verify-server-certificate=no} on-error={}`,
+    `/interface ovpn-client enable ${target}`,
     `/ip route add dst-address=${cfg.network} gateway=${iface} comment="Auto by Billing: subnet VPN/RADIUS"`,
     ...renderRadiusClientLines(cfg.server_ip, peerIp, peer),
     '# Opsional - verifikasi sertifikat server: unduh CA dari menu OpenVPN Server (Unduh CA), lalu',
     '#   /certificate import file-name=raniah-ovpn-ca.crt',
-    `#   /interface ovpn-client set [find name=${iface}] verify-server-certificate=yes`,
+    `#   /interface ovpn-client set ${target} verify-server-certificate=yes`,
     '',
   ].join('\n');
 }

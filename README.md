@@ -206,7 +206,7 @@ Backend bisa dijalankan sebagai pengguna sistem `billing` lewat unit systemd, se
 sudo deploy/install-service.sh
 ```
 
-Skrip memasang `billing.service` (`User=billing`, `Restart=always`, `ProtectSystem=strict`, hanya `uploads/` dan `/etc` yang writable) dan `/etc/sudoers.d/billing` yang hanya mengizinkan restart PostgreSQL/FreeRADIUS, perubahan zona waktu, serta pengelolaan unit VPN tetap (`wg-quick@wg-billing`, `openvpn-client@raniah-vpn`, `raniah-sstp`, `raniah-l2tp`, dan `xl2tpd`) via `sudo -n`, tanpa wildcard. Bila `FREERADIUS_RESTART_ON_SYNC=1` dipakai, `FREERADIUS_SERVICE` harus tetap `freeradius` agar cocok dengan sudoers.
+Skrip memasang `billing.service` (`User=billing`, `Restart=always`, `ProtectSystem=strict`, hanya `uploads/` dan `/etc` yang writable) dan `/etc/sudoers.d/billing` yang hanya mengizinkan restart PostgreSQL/FreeRADIUS, perubahan zona waktu, serta pengelolaan unit VPN tetap (`wg-quick@wg-billing`, `openvpn-client@raniah-vpn`, `raniah-sstp`, `raniah-l2tp`, `raniah-sstp-server`, dan `xl2tpd`) via `sudo -n`, tanpa wildcard. Bila `FREERADIUS_RESTART_ON_SYNC=1` dipakai, `FREERADIUS_SERVICE` harus tetap `freeradius` agar cocok dengan sudoers.
 
 Catatan keamanan tambahan:
 
@@ -327,6 +327,28 @@ Di CHR (ROS v7), aktifkan L2TP server dan buat PPP secret:
 ```
 
 Buka di firewall input CHR: `udp/1701` (L2TP), serta `udp/500`, `udp/4500`, dan protokol `ipsec-esp` bila memakai IPsec.
+
+### VPN Server Mandiri (NAS → billing)
+
+Selain menjadi client, server billing dapat menjadi **VPN Server** sendiri sehingga MikroTik NAS dial-in langsung ke billing tanpa CHR (menu **Sistem → Koneksi VPN → VPN Server**). Tiga tab tersedia: **WireGuard Server**, **OpenVPN Server**, dan **SSTP Server**. L2TP Server sudah **diganti SSTP Server** karena lebih mudah menembus firewall (TCP 443, TLS) dan tidak butuh IPsec. Satu client VPN tidak boleh aktif bersamaan dengan server; menghubungkan server otomatis mematikan client.
+
+| Tab | Interface | Port | Catatan |
+|-----|-----------|------|---------|
+| WireGuard Server | `wg-server` | UDP 51820 | Hanya RouterOS v7 |
+| OpenVPN Server | `tun-ovpn-srv` | TCP 1194 | Untuk RouterOS v6 (wajib `/dev/net/tun`) |
+| SSTP Server | `pppN` | TCP 443 | RouterOS v6 dan v7 (wajib `/dev/ppp`) |
+
+Hal penting SSTP Server:
+
+- Daemon `sstpd` (Python, paket `sstp-server`) dipasang oleh `install.sh` / `deploy/install-vpn-helper.sh` ke venv root-owned `/opt/raniah-sstp/venv`. Tanpa venv itu, tombol Aktifkan ditolak dengan pesan pemasangan.
+- Sertifikat **self-signed dibuat otomatis** (`/etc/raniah-sstp/server.{crt,key}`) saat pengaturan disimpan. Skrip MikroTik memakai `verify-server-certificate=no`, jadi tidak perlu menempel CA.
+- Autentikasi memakai `/etc/ppp/chap-secrets` (MSCHAPv2). Alamat IP peer **selalu diambil dari kolom alamat chap-secrets** (statis), bukan dari pool `sstpd`: pool membuat alamat berubah di tengah negosiasi IPCP (alamat pool lalu alamat chap) dan sebagian RouterOS menggagalkan negosiasi sehingga interface tidak pernah berstatus berjalan (`R`). Konsekuensinya satu peer = satu sesi; kalau router punya dua interface SSTP dengan user yang sama, matikan salah satunya agar tidak bentrok IP.
+- Entri `nas` di FreeRADIUS ikut IP statis itu, jadi alamat NAS tidak berubah saat reconnect.
+- Crypto Binding dari `sstpd` 0.7.2 tidak kompatibel dengan client lain (RouterOS dan `sstpc`), sehingga skrip pemasangan mematikan verifikasinya. Atribut CB tetap dikirim client.
+- Port default 443 bertabrakan dengan Nginx/reverse proxy bila keduanya memakai 443 di host yang sama. Bila 443 sudah dipakai, ganti Port TCP di form (mis. 4443). Skrip SALIN hanya menulis properti `port` pada RouterOS yang mendukungnya (dibungkus `:do/on-error`); RouterOS lama yang belum mengenal properti itu mencetak peringatan dan tetap memakai 443, jadi ganti port server ke 443 atau upgrade RouterOS.
+- Buka `tcp/443` (atau port pilihan) di firewall cloud/security group selain UFW; helper hanya mengurus UFW.
+
+Setelah peer ditambahkan, tombol **Salin Script** menghasilkan skrip RouterOS (interface client, rute ke subnet VPN, dan baris RADIUS + secret yang sudah tersinkron ke FreeRADIUS). Buka `udp/51820`, `tcp/1194`, atau `tcp/443` sesuai tab yang dipakai, dan jangan lupa menambahkan rule `input accept` untuk interface tunnel di CHR/NAS.
 
 #### Catatan Pengguna Proxmox LXC
 

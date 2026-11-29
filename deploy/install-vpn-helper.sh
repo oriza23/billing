@@ -92,4 +92,49 @@ if [[ "$SELFTEST_RC" -ne 5 ]]; then
   exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# SSTP Server (mode "server mandiri"): daemon sstpd dari venv milik root.
+# Dipasang di sini supaya install.sh dan install-service.sh sama-sama siap.
+# ---------------------------------------------------------------------------
+SSTP_DIR=/opt/raniah-sstp
+SSTP_PIN=0.7.2
+install -d -m 0755 -o root -g root "$SSTP_DIR"
+if [[ ! -x "$SSTP_DIR/venv/bin/sstpd" ]]; then
+  if ! dpkg -s python3-venv >/dev/null 2>&1; then
+    apt-get install -y python3-venv >/dev/null 2>&1 || true
+  fi
+  if python3 -m venv "$SSTP_DIR/venv" >/dev/null 2>&1 \
+    && "$SSTP_DIR/venv/bin/pip" install --no-cache-dir --quiet "sstp-server==${SSTP_PIN}" >/dev/null 2>&1; then
+    chown -R root:root "$SSTP_DIR"
+    chmod -R go-w "$SSTP_DIR"
+  else
+    echo "Peringatan: sstpd gagal dipasang. VPN Server SSTP tidak bisa dipakai sampai 'apt install python3-venv' berhasil lalu skrip ini dijalankan ulang." >&2
+  fi
+fi
+
+# Crypto Binding di sstpd 0.7.2 dihitung ulang dengan layout yang tidak cocok dengan client
+# lain (RouterOS maupun sstpc), sehingga semua koneksi di-abort. Atribut CB tetap dikirim
+# client; server cukup tidak memverifikasi nilainya. Patch ini idempoten.
+for SSTP_PY in "$SSTP_DIR"/venv/lib/python3.*/site-packages/sstpd/sstp.py; do
+  [[ -f "$SSTP_PY" ]] || continue
+  if grep -q 'return self.factory.pppd_sstp_api_plugin is not None' "$SSTP_PY"; then
+    sed -i 's/        return self.factory.pppd_sstp_api_plugin is not None/        return False  # RANIAH: CMAC sstpd tidak cocok dengan client lain/' "$SSTP_PY"
+  fi
+done
+
+for SSTP_PY in "$SSTP_DIR"/venv/lib/python3.*/site-packages/sstpd/ppp.py; do
+  [[ -f "$SSTP_PY" ]] || continue
+  # sstpd memanggil logger.info("pppd says", data) tanpa placeholder: setiap baris pppd
+  # mencetak traceback "not all arguments converted" dan menutupi pesan aslinya.
+  if grep -q 'logger.info("pppd says", data)' "$SSTP_PY"; then
+    sed -i 's/logger.info("pppd says", data)/logger.info("pppd says %s", data)/' "$SSTP_PY"
+  fi
+done
+
+if [[ -x "$SSTP_DIR/venv/bin/sstpd" ]] && "$SSTP_DIR/venv/bin/sstpd" --help >/dev/null 2>&1; then
+  echo "SSTP Server (sstpd $(basename "$SSTP_DIR")) siap: $SSTP_DIR/venv/bin/sstpd"
+else
+  echo "Peringatan: sstpd belum bisa dijalankan; periksa $SSTP_DIR/venv." >&2
+fi
+
 echo "Helper VPN terpasang: $BIN (root:root 755)"

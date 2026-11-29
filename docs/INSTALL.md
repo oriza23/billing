@@ -19,7 +19,7 @@ graph TD
   F --> G["Node.js 22 + npm\nbackend + migrasi"]
   G --> H["Build React frontend"]
   H --> V["Helper VPN + sudoers\nlalu PM2 opsional"]
-  V --> I["Paket VPN client\nWireGuard · OpenVPN · SSTP · L2TP"]
+  V --> I["Paket VPN client + sstpd\n(WireGuard · OpenVPN · SSTP · L2TP)"]
   I --> J([Selesai])
 
   classDef raniahApp fill:#1e3a8a,stroke:#172554,color:#ffffff,stroke-width:2px

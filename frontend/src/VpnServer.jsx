@@ -5,7 +5,7 @@ import api from './api/axios.js'
 import { fireError, fireSuccess } from './swals.js'
 import { showVpnScriptModal } from './vpnScript.js'
 import VpnOvpnServer from './VpnOvpnServer.jsx'
-import VpnL2tpServer from './VpnL2tpServer.jsx'
+import VpnSstpServer from './VpnSstpServer.jsx'
 
 const API = '/sistem/vpn/server'
 const CARD = 'mt-6 rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900'
@@ -51,7 +51,9 @@ async function copyText(value, title) {
 function VpnServer() {
   const [kind, setKind] = useState(() => {
     const saved = sessionStorage.getItem('vpn-server-kind')
-    return saved === 'ovpn' || saved === 'l2tp' ? saved : 'wireguard'
+    // 'l2tp' hanya tersisa di sesi lama: server L2TP sudah diganti SSTP Server.
+    const normalized = saved === 'l2tp' ? 'sstp' : saved
+    return normalized === 'ovpn' || normalized === 'sstp' ? normalized : 'wireguard'
   })
   const [data, setData] = useState(null)
   const [form, setForm] = useState({ public_endpoint: '', listen_port: '51820', address: '10.220.0.1/24' })
@@ -120,7 +122,7 @@ function VpnServer() {
     if (action === 'enable') {
       const confirm = await Swal.fire({
         title: 'Aktifkan VPN Server?',
-        text: 'WireGuard, OpenVPN, SSTP, dan L2TP client akan diputuskan. Port UDP server dibuka di UFW.',
+        text: 'WireGuard, OpenVPN, SSTP, dan L2TP client akan diputuskan. Port server dibuka di UFW.',
         icon: 'warning',
         showCancelButton: true,
         confirmButtonText: 'Ya, aktifkan',
@@ -215,9 +217,9 @@ function VpnServer() {
       <div className="mt-6 inline-flex rounded-xl border border-gray-200 bg-slate-100 p-1 dark:border-slate-700 dark:bg-slate-800" role="tablist" aria-label="Jenis VPN Server">
         {kindTab('wireguard', 'WireGuard Server (ROS v7)')}
         {kindTab('ovpn', 'OpenVPN Server (ROS v6)')}
-        {kindTab('l2tp', 'L2TP Server (ROS v6/v7)')}
+        {kindTab('sstp', 'SSTP Server (ROS v6/v7)')}
       </div>
-      {kind === 'ovpn' ? <VpnOvpnServer /> : kind === 'l2tp' ? <VpnL2tpServer /> : (
+      {kind === 'ovpn' ? <VpnOvpnServer /> : kind === 'sstp' ? <VpnSstpServer /> : (
       <>
       <div className={CARD} aria-live="polite">
         <div className="flex flex-wrap items-center justify-between gap-3">

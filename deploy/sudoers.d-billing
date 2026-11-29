@@ -23,11 +23,16 @@ billing ALL=(root) NOPASSWD: \
   /usr/bin/systemctl reset-failed raniah-sstp, \
   /usr/bin/systemctl reset-failed raniah-l2tp, \
   /usr/bin/systemctl reset-failed xl2tpd, \
+  /usr/bin/systemctl enable --now raniah-sstp-server, \
+  /usr/bin/systemctl restart raniah-sstp-server, \
+  /usr/bin/systemctl disable --now raniah-sstp-server, \
+  /usr/bin/systemctl reset-failed raniah-sstp-server, \
   /usr/bin/wg show wg-billing dump, \
   /usr/bin/journalctl -u wg-quick@wg-billing -n 10 --no-pager, \
   /usr/bin/journalctl -u openvpn-client@raniah-vpn -n 10 --no-pager, \
   /usr/bin/journalctl -u raniah-sstp -n 20 --no-pager, \
   /usr/bin/journalctl -u raniah-l2tp -u xl2tpd -n 20 --no-pager, \
+  /usr/bin/journalctl -u raniah-sstp-server -n 20 --no-pager, \
   /usr/local/sbin/raniah-vpn-helper apply, \
   /usr/local/sbin/raniah-vpn-helper cycle wireguard stop, \
   /usr/local/sbin/raniah-vpn-helper cycle wireguard start, \
@@ -64,14 +69,14 @@ billing ALL=(root) NOPASSWD: \
   /usr/bin/cat /etc/openvpn/server/raniah-pki/ca.crt, \
   /usr/bin/cat /run/openvpn-server/status-raniah.log, \
   /usr/local/sbin/raniah-vpn-helper apply-ovpn-server, \
-  /usr/local/sbin/raniah-vpn-helper apply-l2tp-server, \
-  /usr/local/sbin/raniah-vpn-helper start-l2tp-server, \
-  /usr/local/sbin/raniah-vpn-helper stop-l2tp-server, \
+  /usr/local/sbin/raniah-vpn-helper apply-sstp-server, \
+  /usr/local/sbin/raniah-vpn-helper start-sstp-server, \
+  /usr/local/sbin/raniah-vpn-helper stop-sstp-server, \
   /usr/local/sbin/raniah-vpn-helper cycle ovpn-server stop, \
   /usr/local/sbin/raniah-vpn-helper cycle ovpn-server start, \
   /usr/local/sbin/raniah-vpn-helper cycle ovpn-server restart, \
   /usr/local/sbin/raniah-vpn-helper cycle ovpn-server disable, \
-  /usr/local/sbin/raniah-vpn-helper cycle l2tp-server stop, \
-  /usr/local/sbin/raniah-vpn-helper cycle l2tp-server start, \
-  /usr/local/sbin/raniah-vpn-helper cycle l2tp-server restart, \
-  /usr/local/sbin/raniah-vpn-helper cycle l2tp-server disable
+  /usr/local/sbin/raniah-vpn-helper cycle sstp-server stop, \
+  /usr/local/sbin/raniah-vpn-helper cycle sstp-server start, \
+  /usr/local/sbin/raniah-vpn-helper cycle sstp-server restart, \
+  /usr/local/sbin/raniah-vpn-helper cycle sstp-server disable

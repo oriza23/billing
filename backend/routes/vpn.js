@@ -282,7 +282,7 @@ router.post('/server/action', async (req, res) => {
     const status = await vpn.service.controlServer(action, bundle.server, bundle.peers);
     const view = vpn.presentServer(await vpn.loadServer(pool), status);
     const message = action === 'disable'
-      ? 'VPN Server dimatikan. Port UDP dan subnet-nya ditutup di UFW.'
+      ? 'VPN Server dimatikan. Port TCP dan subnet-nya ditutup di UFW.'
       : action === 'restart'
         ? 'VPN Server di-restart. VPN Client ikut dimatikan bila masih jalan.'
         : 'VPN Server aktif. Keempat VPN Client dimatikan supaya tidak bentrok.';
@@ -442,122 +442,122 @@ router.get('/server/ovpn/peers/:id/script', async (req, res) => {
   }
 });
 
-async function l2tpPayload(live) {
-  const bundle = await vpn.loadL2tpServer(pool);
-  const view = vpn.presentL2tpServer(bundle, live || { peers: [] });
+async function sstpPayload(live) {
+  const bundle = await vpn.loadSstpServer(pool);
+  const view = vpn.presentSstpServer(bundle, live || { peers: [] });
   return { bundle, view };
 }
 
-router.get('/server/l2tp', async (req, res) => {
+router.get('/server/sstp', async (req, res) => {
   try {
-    const live = await vpn.service.getL2tpServerStatus();
-    const { view } = await l2tpPayload(live);
+    const live = await vpn.service.getSstpServerStatus();
+    const { view } = await sstpPayload(live);
     res.json({ success: true, ...view, status: live });
   } catch (error) {
-    console.error('[vpn] l2tp server:', error);
-    res.status(500).json({ success: false, message: 'Gagal membaca L2TP Server.' });
+    console.error('[vpn] sstp server:', error);
+    res.status(500).json({ success: false, message: 'Gagal membaca SSTP Server.' });
   }
 });
 
-router.post('/server/l2tp/save', async (req, res) => {
+router.post('/server/sstp/save', async (req, res) => {
   try {
-    const bundle = await vpn.saveL2tpServerSettings(pool, req.body || {}, req.user?.username);
-    const status = await vpn.service.syncL2tpServer(bundle.server, bundle.peers);
-    const view = vpn.presentL2tpServer(bundle, status);
+    const bundle = await vpn.saveSstpServerSettings(pool, req.body || {}, req.user?.username);
+    const status = await vpn.service.syncSstpServer(bundle.server, bundle.peers);
+    const view = vpn.presentSstpServer(bundle, status);
     res.json({
       success: true,
-      message: status.state === 'active' ? 'Pengaturan L2TP disimpan dan diterapkan ulang.' : 'Pengaturan L2TP disimpan.',
+      message: status.state === 'active' ? 'Pengaturan SSTP disimpan dan diterapkan ulang.' : 'Pengaturan SSTP disimpan.',
       ...view,
       status,
     });
   } catch (error) {
-    sendError(res, error, 'Gagal menyimpan L2TP Server.');
+    sendError(res, error, 'Gagal menyimpan SSTP Server.');
   }
 });
 
-router.post('/server/l2tp/action', async (req, res) => {
+router.post('/server/sstp/action', async (req, res) => {
   const action = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
   if (!['enable', 'disable', 'restart'].includes(action)) {
     return res.status(400).json({ success: false, message: 'Aksi harus enable, disable, atau restart.' });
   }
   try {
-    const bundle = await vpn.loadL2tpServer(pool);
-    const status = await vpn.service.controlL2tpServer(action, bundle.server, bundle.peers);
-    const view = vpn.presentL2tpServer(await vpn.loadL2tpServer(pool), status);
+    const bundle = await vpn.loadSstpServer(pool);
+    const status = await vpn.service.controlSstpServer(action, bundle.server, bundle.peers);
+    const view = vpn.presentSstpServer(await vpn.loadSstpServer(pool), status);
     if (action === 'disable' && status.state === 'active') {
       return res.status(500).json({
         success: false,
-        message: 'L2TP Server masih aktif setelah perintah matikan.',
+        message: 'SSTP Server masih aktif setelah perintah matikan.',
         ...view,
         status,
       });
     }
     const message = action === 'disable'
-      ? 'L2TP Server dimatikan. Port UDP dan subnet-nya ditutup di UFW.'
+      ? 'SSTP Server dimatikan. Port TCP dan subnet-nya ditutup di UFW.'
       : action === 'restart'
-        ? 'L2TP Server di-restart. VPN Client ikut dimatikan bila masih jalan.'
-        : 'L2TP Server aktif. VPN Client dimatikan. WireGuard Server dan OpenVPN Server tetap boleh hidup.';
+        ? 'SSTP Server di-restart. VPN Client ikut dimatikan bila masih jalan.'
+        : 'SSTP Server aktif. VPN Client dimatikan. WireGuard Server dan OpenVPN Server tetap boleh hidup.';
     return res.json({ success: true, message, ...view, status });
   } catch (error) {
     const status = Number(error.status) || 500;
     const detail = String(error.message || '').trim();
     return res.status(status).json({
       success: false,
-      message: detail || 'Gagal mengubah L2TP Server.',
+      message: detail || 'Gagal mengubah SSTP Server.',
       field: error.field || undefined,
     });
   }
 });
 
-router.post('/server/l2tp/peers', async (req, res) => {
+router.post('/server/sstp/peers', async (req, res) => {
   try {
-    const { bundle } = await vpn.addL2tpPeer(pool, req.body || {});
-    const status = await vpn.service.syncL2tpServer(bundle.server, bundle.peers);
-    const view = vpn.presentL2tpServer(bundle, status);
-    res.json({ success: true, message: 'Peer L2TP ditambahkan. IP VPN dan RADIUS secret dibuat otomatis.', ...view, status });
+    const { bundle } = await vpn.addSstpPeer(pool, req.body || {});
+    const status = await vpn.service.syncSstpServer(bundle.server, bundle.peers);
+    const view = vpn.presentSstpServer(bundle, status);
+    res.json({ success: true, message: 'Peer SSTP ditambahkan. IP VPN dan RADIUS secret dibuat otomatis.', ...view, status });
   } catch (error) {
-    sendError(res, error, 'Gagal menambah peer L2TP.');
+    sendError(res, error, 'Gagal menambah peer SSTP.');
   }
 });
 
-router.patch('/server/l2tp/peers/:id', async (req, res) => {
+router.patch('/server/sstp/peers/:id', async (req, res) => {
   const id = peerId(req.params.id);
   if (!id) {
     return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
   }
   try {
-    const bundle = await vpn.updateL2tpPeer(pool, id, req.body || {});
-    const status = await vpn.service.syncL2tpServer(bundle.server, bundle.peers);
-    const view = vpn.presentL2tpServer(bundle, status);
-    return res.json({ success: true, message: 'Peer L2TP diperbarui.', ...view, status });
+    const bundle = await vpn.updateSstpPeer(pool, id, req.body || {});
+    const status = await vpn.service.syncSstpServer(bundle.server, bundle.peers);
+    const view = vpn.presentSstpServer(bundle, status);
+    return res.json({ success: true, message: 'Peer SSTP diperbarui.', ...view, status });
   } catch (error) {
-    return sendError(res, error, 'Gagal memperbarui peer L2TP.');
+    return sendError(res, error, 'Gagal memperbarui peer SSTP.');
   }
 });
 
-router.delete('/server/l2tp/peers/:id', async (req, res) => {
+router.delete('/server/sstp/peers/:id', async (req, res) => {
   const id = peerId(req.params.id);
   if (!id) {
     return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
   }
   try {
-    const bundle = await vpn.deleteL2tpPeer(pool, id);
-    const status = await vpn.service.syncL2tpServer(bundle.server, bundle.peers);
-    const view = vpn.presentL2tpServer(bundle, status);
-    return res.json({ success: true, message: 'Peer L2TP dihapus.', ...view, status });
+    const bundle = await vpn.deleteSstpPeer(pool, id);
+    const status = await vpn.service.syncSstpServer(bundle.server, bundle.peers);
+    const view = vpn.presentSstpServer(bundle, status);
+    return res.json({ success: true, message: 'Peer SSTP dihapus.', ...view, status });
   } catch (error) {
-    return sendError(res, error, 'Gagal menghapus peer L2TP.');
+    return sendError(res, error, 'Gagal menghapus peer SSTP.');
   }
 });
 
-router.get('/server/l2tp/peers/:id/script', async (req, res) => {
+router.get('/server/sstp/peers/:id/script', async (req, res) => {
   const id = peerId(req.params.id);
   if (!id) {
     return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
   }
   try {
-    const bundle = await vpn.loadL2tpServer(pool);
-    const result = vpn.l2tpServerScript(bundle, id);
+    const bundle = await vpn.loadSstpServer(pool);
+    const result = vpn.sstpServerScript(bundle, id);
     return res.json({ success: true, ...result });
   } catch (error) {
     return sendError(res, error, 'Gagal membuat script MikroTik.');

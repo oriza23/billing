@@ -606,6 +606,8 @@ ensure_node
 info "=== Paket VPN client: wireguard-tools, openvpn, sstp-client, xl2tpd, ppp ==="
 apt_get install -y wireguard-tools openvpn sstp-client xl2tpd ppp \
   || warn "Sebagian paket VPN gagal dipasang. Menu Koneksi VPN tetap tampil; pasang manual: apt install wireguard-tools openvpn sstp-client xl2tpd ppp"
+# VPN Server SSTP (mode server mandiri) memakai daemon sstpd dari venv Python root-owned.
+# Paket python3-venv + instalasi pip-nya ditangani deploy/install-vpn-helper.sh di bagian 5b.
 # Unit bawaan Ubuntu membatasi openvpn-server@ ke 10 proses. auth-user-pass-verify
 # lalu gagal fork (errno 11). Drop-in ini melepas batas itu sebelum service dihidupkan.
 run_root install -d -m 0755 /etc/systemd/system/openvpn-server@raniah-server.service.d
@@ -1074,7 +1076,7 @@ elif [[ ! "$APP_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
 else
   # Helper VPN dan sudoers-nya dipasang di bagian 5b (sebelum PM2), untuk TARGET_USER.
   info "=== sudoers layanan & VPN untuk ${APP_USER} ==="
-  VPN_UNITS=(wg-quick@wg-billing openvpn-client@raniah-vpn raniah-sstp raniah-l2tp)
+  VPN_UNITS=(wg-quick@wg-billing openvpn-client@raniah-vpn raniah-sstp raniah-l2tp raniah-sstp-server)
   SUDO_CMDS=()
   for SYSTEMCTL_BIN in /bin/systemctl /usr/bin/systemctl; do
     SUDO_CMDS+=("${SYSTEMCTL_BIN} restart postgresql" "${SYSTEMCTL_BIN} restart freeradius" "${SYSTEMCTL_BIN} reload freeradius")
@@ -1092,7 +1094,7 @@ else
   SUDO_CMDS+=("/usr/bin/wg show wg-billing dump" "/usr/local/sbin/raniah-vpn-helper apply")
   # Restart/connect/disconnect tidak memakai systemctl restart mentah. Helper root yang
   # menghentikan unit, membunuh proses yatim, menunggu interface hilang, lalu start.
-  for VPN_PROTO in wireguard openvpn sstp l2tp server ovpn-server l2tp-server; do
+  for VPN_PROTO in wireguard openvpn sstp l2tp server ovpn-server sstp-server; do
     for VPN_ACTION in stop start restart disable; do
       SUDO_CMDS+=("/usr/local/sbin/raniah-vpn-helper cycle ${VPN_PROTO} ${VPN_ACTION}")
     done
@@ -1115,9 +1117,9 @@ else
     "/usr/bin/cat /etc/openvpn/server/raniah-pki/ca.crt"
     "/usr/bin/cat /run/openvpn-server/status-raniah.log"
     "/usr/local/sbin/raniah-vpn-helper apply-ovpn-server"
-    "/usr/local/sbin/raniah-vpn-helper apply-l2tp-server"
-    "/usr/local/sbin/raniah-vpn-helper start-l2tp-server"
-    "/usr/local/sbin/raniah-vpn-helper stop-l2tp-server"
+    "/usr/local/sbin/raniah-vpn-helper apply-sstp-server"
+    "/usr/local/sbin/raniah-vpn-helper start-sstp-server"
+    "/usr/local/sbin/raniah-vpn-helper stop-sstp-server"
   )
   # Log unit VPN ditampilkan di UI saat koneksi belum tersambung. SSTP/L2TP 20 baris
   # supaya pesan TLS/sertifikat/auth tidak terpotong baris Exit pppd. Log L2TP menggabungkan
@@ -1126,6 +1128,7 @@ else
     case "$VPN_UNIT" in
       raniah-sstp) SUDO_CMDS+=("/usr/bin/journalctl -u raniah-sstp -n 20 --no-pager") ;;
       raniah-l2tp) SUDO_CMDS+=("/usr/bin/journalctl -u raniah-l2tp -u xl2tpd -n 20 --no-pager") ;;
+      raniah-sstp-server) SUDO_CMDS+=("/usr/bin/journalctl -u raniah-sstp-server -n 20 --no-pager") ;;
       *) SUDO_CMDS+=("/usr/bin/journalctl -u ${VPN_UNIT} -n 10 --no-pager") ;;
     esac
   done

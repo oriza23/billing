@@ -22,7 +22,7 @@ const UNITS = {
   l2tp: 'raniah-l2tp',
   server: 'wg-quick@wg-server',
   'ovpn-server': 'openvpn-server@raniah-server',
-  'l2tp-server': 'xl2tpd',
+  'sstp-server': 'raniah-sstp-server',
 };
 // Unit pendamping yang ikut dimatikan saat protokolnya dilepas (daemon-nya hanya dipakai protokol itu).
 const COMPANION_UNITS = {
@@ -35,7 +35,8 @@ const INTERFACES = {
   l2tp: 'raniah-l2tp',
   server: 'wg-server',
   'ovpn-server': 'tun-ovpn-srv',
-  'l2tp-server': 'xl2tp-server',
+  // SSTP Server memakai pppd dengan interface dinamis (pppN). Status dihitung dari daftar ppp.
+  'sstp-server': 'ppp0',
 };
 const PATHS = {
   wireguard: '/etc/wireguard/wg-billing.conf',
@@ -71,19 +72,26 @@ const PATHS = {
   ovpnServerStatus: '/run/openvpn-server/status-raniah.log',
   ovpnServerOverride: '/etc/systemd/system/openvpn-server@raniah-server.service.d/override.conf',
   ovpnServerUfw: '/etc/openvpn/server/raniah-server.ufw',
-  l2tpServerOptions: '/etc/ppp/options.xl2tpd',
-  l2tpServerChap: '/etc/ppp/chap-secrets',
-  l2tpServerUfw: '/etc/xl2tpd/raniah-l2tp-server.ufw',
+  // SSTP Server: sstpd (venv Python) + pppd. Sertifikat self-signed dibuat otomatis saat simpan.
+  sstpServerDir: '/etc/raniah-sstp',
+  sstpServerCert: '/etc/raniah-sstp/server.crt',
+  sstpServerKey: '/etc/raniah-sstp/server.key',
+  sstpServerOptions: '/etc/ppp/options.sstpd',
+  sstpServerChap: '/etc/ppp/chap-secrets',
+  sstpServerUnit: '/etc/systemd/system/raniah-sstp-server.service',
+  sstpServerUfw: '/etc/raniah-sstp/raniah-sstp-server.ufw',
+  sstpdBin: '/opt/raniah-sstp/venv/bin/sstpd',
 };
 const SERVER_DEFAULT_PORT = 51820;
 const SERVER_DEFAULT_ADDRESS = '10.220.0.1/24';
 const SERVER_MAX_PEERS = 200;
 const OVPN_SERVER_DEFAULT_PORT = 1194;
 const OVPN_SERVER_DEFAULT_NETWORK = '10.221.0.0/24';
-const CYCLE_PROTOCOLS = [...PROTOCOLS, 'server', 'ovpn-server', 'l2tp-server'];
-const HUB_PROTOCOLS = ['server', 'ovpn-server', 'l2tp-server'];
-const L2TP_SERVER_DEFAULT_PORT = 1701;
-const L2TP_SERVER_DEFAULT_NETWORK = '10.222.0.0/24';
+const CYCLE_PROTOCOLS = [...PROTOCOLS, 'server', 'ovpn-server', 'sstp-server'];
+const HUB_PROTOCOLS = ['server', 'ovpn-server', 'sstp-server'];
+// SSTP Server: TCP 443 (paling mudah menembus firewall). Subnet 10.222.0.0/24 tidak dipakai protokol lain.
+const SSTP_SERVER_DEFAULT_PORT = 443;
+const SSTP_SERVER_DEFAULT_NETWORK = '10.222.0.0/24';
 // keepalive tidak boleh digandakan dengan ping / ping-exit / ping-restart (error OpenVPN).
 const OVPN_LIVENESS = ['keepalive', 'ping', 'ping-exit', 'ping-restart'];
 const OVPN_RESILIENCE_ALWAYS = ['resolv-retry infinite', 'persist-key', 'persist-tun'];
@@ -1001,7 +1009,7 @@ function renderL2tpOptions(cfg) {
   ].join('\n');
 }
 
-function validateL2tpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_SERVER_DEFAULT_NETWORK, '10.210.0.0/24'] } = {}) {
+function validateSstpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_SERVER_DEFAULT_NETWORK, '10.210.0.0/24'] } = {}) {
   const source = input || {};
   const endpointRaw = String(source.public_endpoint || '').trim();
   let endpoint = '';
@@ -1014,12 +1022,12 @@ function validateL2tpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_
     }).host;
   }
   const port = source.listen_port == null || source.listen_port === ''
-    ? L2TP_SERVER_DEFAULT_PORT
+    ? SSTP_SERVER_DEFAULT_PORT
     : Number(source.listen_port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    fail('Port UDP harus 1-65535.', 'listen_port');
+    fail('Port TCP harus 1-65535.', 'listen_port');
   }
-  const networkText = String(source.network || L2TP_SERVER_DEFAULT_NETWORK).trim();
+  const networkText = String(source.network || SSTP_SERVER_DEFAULT_NETWORK).trim();
   const parsed = parseCidr(networkText, { minPrefix: 16 });
   if (!parsed || parsed.ip !== parsed.network || parsed.prefix > 30) {
     fail('Subnet harus alamat jaringan /16 sampai /30, misalnya 10.222.0.0/24.', 'network');
@@ -1029,7 +1037,7 @@ function validateL2tpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_
   }
   for (const other of avoidCidrs) {
     if (other && cidrOverlaps(parsed.cidr, other)) {
-      fail('Subnet L2TP bentrok dengan subnet VPN lain.', 'network');
+      fail('Subnet SSTP bentrok dengan subnet VPN lain.', 'network');
     }
   }
   return {
@@ -1042,7 +1050,7 @@ function validateL2tpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_
   };
 }
 
-function validateL2tpPeer(input, existing = null) {
+function validateSstpPeer(input, existing = null) {
   const source = input || {};
   const name = String(source.name || '').trim();
   if (!PEER_NAME_RE.test(name)) {
@@ -1068,39 +1076,52 @@ function validateL2tpPeer(input, existing = null) {
   return { name, username, password, enabled };
 }
 
-function allocateL2tpAddress(networkText, usedAddresses) {
+function allocateSstpAddress(networkText, usedAddresses) {
   return allocateOvpnAddress(networkText, usedAddresses);
 }
 
-function renderL2tpServerConf(server) {
-  const cfg = validateL2tpServer(server, { avoidCidrs: [] });
+function renderSstpServerUnit(server) {
+  const cfg = validateSstpServer(server, { avoidCidrs: [] });
   return [
-    '; Dibuat otomatis oleh RANIAH. L2TP server murni, tanpa IPsec.',
-    '[global]',
-    `port = ${cfg.listen_port}`,
-    `auth file = ${PATHS.l2tpServerChap}`,
-    `; raniah-subnet ${cfg.network}`,
+    '# RANIAH Billing - dibuat otomatis dari menu Sistem > Koneksi VPN. Jangan diedit manual.',
+    '[Unit]',
+    'Description=RANIAH SSTP Server (sstpd)',
+    'After=network-online.target',
+    'Wants=network-online.target',
     '',
-    '[lns default]',
-    `ip range = ${cfg.range_start}-${cfg.range_end}`,
-    `local ip = ${cfg.server_ip}`,
-    'require chap = yes',
-    'refuse pap = yes',
-    'require authentication = yes',
-    `pppoptfile = ${PATHS.l2tpServerOptions}`,
-    'length bit = yes',
+    '[Service]',
+    'Type=simple',
+    // Tanpa --remote: sstpd tidak memakai pool sendiri, sehingga IP peer selalu diambil dari
+    // chap-secrets (statis). Dengan pool, alamat berubah di tengah negosiasi (pool lalu chap)
+    // dan sebagian RouterOS gagal menyelesaikan IPCP sehingga interface tidak pernah "R".
+    `ExecStart=${PATHS.sstpdBin} -l 0.0.0.0 -p ${cfg.listen_port}`
+      + ` -c ${PATHS.sstpServerCert} -k ${PATHS.sstpServerKey}`
+      + ` --local ${cfg.server_ip} --pppd /usr/sbin/pppd`
+      + ` --pppd-config ${PATHS.sstpServerOptions} -v 20`,
+    'Restart=always',
+    'RestartSec=3',
+    'KillMode=mixed',
+    'TimeoutStopSec=10',
+    // Firewall sync membaca baris di bawah, bukan menghitung ulang dari input pengguna.
+    `# raniah-subnet ${cfg.network}`,
+    '',
+    '[Install]',
+    'WantedBy=multi-user.target',
     '',
   ].join('\n');
 }
 
-function renderL2tpServerOptions() {
+function renderSstpServerOptions() {
   return [
-    '# Dibuat otomatis oleh RANIAH. Opsi PPP untuk L2TP server.',
+    '# Dibuat otomatis oleh RANIAH. Opsi PPP untuk SSTP server.',
+    'name sstpd',
     'require-mschap-v2',
-    'mtu 1400',
-    'mru 1400',
-    'lcp-echo-interval 10',
-    'lcp-echo-failure 3',
+    `mtu ${PPP_MTU}`,
+    `mru ${PPP_MTU}`,
+    // Echo 10 detik (bukan 5 seperti client): jalur SSTP/TLS lebih lambat membalas LCP,
+    // echo terlalu rapat membuat pppd memutus link yang sebenarnya sehat.
+    `lcp-echo-interval ${PPP_LCP_ECHO_INTERVAL * 2}`,
+    `lcp-echo-failure ${PPP_LCP_ECHO_FAILURE}`,
     'nodefaultroute',
     'lock',
     'nobsdcomp',
@@ -1110,7 +1131,7 @@ function renderL2tpServerOptions() {
   ].join('\n');
 }
 
-function renderL2tpChapSecrets(peers, existing = '') {
+function renderSstpChapSecrets(peers, existing = '') {
   const enabled = (Array.isArray(peers) ? peers : []).filter((peer) => peer.enabled);
   const ours = new Set(enabled.map((peer) => peer.username));
   const kept = String(existing || '').split('\n').filter((line) => {
@@ -1121,27 +1142,40 @@ function renderL2tpChapSecrets(peers, existing = '') {
     const user = trimmed.split(/\s+/)[0];
     return user && !ours.has(user);
   });
-  const lines = ['# RANIAH L2TP server. Baris peer aktif ditulis ulang otomatis.'];
+  const lines = ['# RANIAH SSTP server. Baris peer aktif ditulis ulang otomatis.'];
   for (const peer of enabled) {
     lines.push(`${peer.username} * ${peer.password} ${peer.address}`);
   }
   return [...lines, ...kept, ''].join('\n');
 }
 
-// L2TP client murni (tanpa IPsec, sesuai L2TP Server Mandiri). Berlaku untuk RouterOS v6 dan v7.
-function renderL2tpServerScript(server, peer) {
-  const cfg = validateL2tpServer(server, { avoidCidrs: [] });
+// SSTP client (server mandiri). Berlaku untuk RouterOS v6 dan v7; sertifikat self-signed
+// server dibuat otomatis, jadi verifikasi sertifikat dimatikan di sisi router.
+function renderSstpServerScript(server, peer) {
+  const cfg = validateSstpServer(server, { avoidCidrs: [] });
   if (!cfg.public_endpoint) {
     fail('Isi endpoint publik sebelum menyalin script.', 'public_endpoint');
   }
-  validateL2tpPeer(peer, peer);
+  validateSstpPeer(peer, peer);
   const peerIp = String(peer.address || '').split('/')[0];
+  // Properti "port" pada /interface sstp-client tidak dikenal RouterOS lama. Bila ikut di baris
+  // `add`, seluruh perintah gagal dan interface tidak dibuat. Jadi port hanya ditulis terpisah,
+  // dibungkus :do/on-error, setelah interface ada. Port 443 (bawaan) tidak ditulis sama sekali.
+  const customPort = Number(cfg.listen_port) !== 443;
   const lines = [
-    `/interface l2tp-client add name="l2tp-raniah" connect-to="${cfg.public_endpoint}" user="${peer.username}" password="${peer.password}" use-ipsec=no allow=mschap2,mschap1,chap,pap add-default-route=no disabled=no comment="Auto by Billing"`,
-    `/ip route add dst-address=${cfg.network} gateway=l2tp-raniah comment="Auto by Billing: subnet VPN/RADIUS"`,
+    `/interface sstp-client add name="sstp-raniah" connect-to="${cfg.public_endpoint}" user="${peer.username}" password="${peer.password}" verify-server-certificate=no add-default-route=no disabled=${customPort ? 'yes' : 'no'} comment="Auto by Billing"`,
+  ];
+  if (customPort) {
+    lines.push(
+      `:do {/interface sstp-client set [find name="sstp-raniah"] port=${cfg.listen_port}} on-error={:put "PERINGATAN: RouterOS ini belum mendukung port custom SSTP (interface tetap memakai 443). Set Port TCP VPN Server ke 443 atau upgrade RouterOS."}`,
+      '/interface sstp-client enable [find name="sstp-raniah"]',
+    );
+  }
+  lines.push(
+    `/ip route add dst-address=${cfg.network} gateway=sstp-raniah comment="Auto by Billing: subnet VPN/RADIUS"`,
     ...renderRadiusClientLines(cfg.server_ip, peerIp, peer),
     ':do { /ip hotspot profile set [find] use-radius=yes } on-error={}',
-  ];
+  );
   return `${lines.join('\n')}\n`;
 }
 
@@ -1179,12 +1213,12 @@ function openvpnScriptBundle(server, peer) {
   });
 }
 
-function l2tpScriptBundle(server, peer) {
-  const text = renderL2tpServerScript(server, peer);
+function sstpServerScriptBundle(server, peer) {
+  const text = renderSstpServerScript(server, peer);
   return scriptResponse({
     v6: text,
     v7: text,
-    notes: ['Skrip L2TP sama untuk RouterOS v6 dan v7 (tanpa IPsec).'],
+    notes: ['Skrip SSTP sama untuk RouterOS v6 dan v7. Sertifikat server self-signed, jadi verifikasi sertifikat dimatikan.'],
   });
 }
 
@@ -1197,9 +1231,10 @@ function chrScriptBundle(params) {
   });
 }
 
-function l2tpServerFirewallSpec(confText) {
-  const portMatch = /^port = (\d+)$/m.exec(String(confText || ''));
-  const netMatch = /^; raniah-subnet (\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})$/m.exec(String(confText || ''));
+// Port dan subnet dibaca dari unit yang sudah dirender (bukan dari input pengguna).
+function sstpServerFirewallSpec(unitText) {
+  const portMatch = /-p (\d{1,5})/.exec(String(unitText || ''));
+  const netMatch = /^# raniah-subnet (\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2})$/m.exec(String(unitText || ''));
   if (!portMatch || !netMatch) {
     return null;
   }
@@ -1211,24 +1246,40 @@ function l2tpServerFirewallSpec(confText) {
   return { port, network: parsed.cidr };
 }
 
-function applyL2tpServerToDisk(server, peers, { root = '', exec = execFileSync } = {}) {
-  const cfg = validateL2tpServer(server, { avoidCidrs: [] });
+// Sertifikat self-signed untuk sstpd. Hanya dibuat sekali; sertifikat yang sudah ada tidak ditimpa.
+function ensureSstpServerCert({ root = '', exec = execFileSync, existsSync = fs.existsSync } = {}) {
+  const at = (target) => path.join(root, target);
+  const cert = at(PATHS.sstpServerCert);
+  const key = at(PATHS.sstpServerKey);
+  if (existsSync(cert) && existsSync(key)) {
+    return;
+  }
+  fs.mkdirSync(path.dirname(cert), { recursive: true, mode: 0o700 });
+  exec('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
+    '-subj', '/CN=raniah-sstp', '-keyout', key, '-out', cert,
+  ], { timeout: 30000, stdio: ['ignore', 'ignore', 'pipe'] });
+  fs.chmodSync(key, 0o600);
+}
+
+function applySstpServerToDisk(server, peers, { root = '', exec = execFileSync, existsSync = fs.existsSync } = {}) {
+  const cfg = validateSstpServer(server, { avoidCidrs: [] });
   const list = Array.isArray(peers) ? peers : [];
   if (list.length > SERVER_MAX_PEERS) {
-    fail(`Maksimal ${SERVER_MAX_PEERS} peer L2TP.`, 'peers');
+    fail(`Maksimal ${SERVER_MAX_PEERS} peer SSTP.`, 'peers');
   }
   const users = new Set();
   const addresses = new Set();
   const network = parseCidr(cfg.network, { minPrefix: 16 });
   const checked = list.map((peer) => {
-    const row = validateL2tpPeer(peer, peer);
+    const row = validateSstpPeer(peer, peer);
     if (users.has(row.username)) {
       fail(`Username ${row.username} dobel.`, 'username');
     }
     users.add(row.username);
     const ip = parseIPv4(String(peer.address || '').split('/')[0]);
     if (ip === null || ip <= network.network + 1 || ip >= network.network + network.size - 1) {
-      fail(`Alamat ${peer.address || ''} di luar subnet L2TP Server.`, 'address');
+      fail(`Alamat ${peer.address || ''} di luar subnet SSTP Server.`, 'address');
     }
     if (addresses.has(ip)) {
       fail(`Alamat ${peer.address} dobel.`, 'address');
@@ -1244,13 +1295,14 @@ function applyL2tpServerToDisk(server, peers, { root = '', exec = execFileSync }
   };
   let existingChap = '';
   try {
-    existingChap = fs.readFileSync(at(PATHS.l2tpServerChap), 'utf8');
+    existingChap = fs.readFileSync(at(PATHS.sstpServerChap), 'utf8');
   } catch {
     existingChap = '';
   }
-  put(PATHS.l2tpdConf, renderL2tpServerConf(cfg), 0o644);
-  put(PATHS.l2tpServerOptions, renderL2tpServerOptions(), 0o644);
-  put(PATHS.l2tpServerChap, renderL2tpChapSecrets(checked, existingChap), 0o600);
+  ensureSstpServerCert({ root, exec, existsSync });
+  put(PATHS.sstpServerOptions, renderSstpServerOptions(), 0o644);
+  put(PATHS.sstpServerChap, renderSstpChapSecrets(checked, existingChap), 0o600);
+  put(PATHS.sstpServerUnit, renderSstpServerUnit(cfg), 0o644);
   reloadSystemd(exec, root);
   return written;
 }
@@ -2203,12 +2255,12 @@ async function syncOvpnServerFirewall(mode, deps, exec) {
   writeText(PATHS.ovpnServerUfw, `${portRule}\nfrom ${spec.network}\n`);
 }
 
-async function syncL2tpServerFirewall(mode, deps, exec) {
+async function syncSstpServerFirewall(mode, deps, exec) {
   const readText = deps.readText || defaultReadText;
   const writeText = deps.writeText || defaultWriteText;
-  const previous = String(readText(PATHS.l2tpServerUfw) || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  const previous = String(readText(PATHS.sstpServerUfw) || '').split('\n').map((line) => line.trim()).filter(Boolean);
   for (const rule of previous) {
-    if (/^\d{1,5}\/udp$/.test(rule)) {
+    if (/^\d{1,5}\/tcp$/.test(rule)) {
       // eslint-disable-next-line no-await-in-loop
       await exec('ufw', ['--force', 'delete', 'allow', rule], { timeout: 20000 });
     } else if (/^from \d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(rule)) {
@@ -2217,25 +2269,25 @@ async function syncL2tpServerFirewall(mode, deps, exec) {
     }
   }
   if (mode !== 'up') {
-    writeText(PATHS.l2tpServerUfw, '');
+    writeText(PATHS.sstpServerUfw, '');
     return;
   }
-  const spec = l2tpServerFirewallSpec(readText(PATHS.l2tpdConf));
+  const spec = sstpServerFirewallSpec(readText(PATHS.sstpServerUnit));
   if (!spec) {
-    throw cycleError(500, 'xl2tpd.conf mode server belum ada. Simpan pengaturan L2TP Server dulu.');
+    throw cycleError(500, 'Unit raniah-sstp-server belum ada. Simpan pengaturan SSTP Server dulu.');
   }
-  const portRule = `${spec.port}/udp`;
-  const opened = await exec('ufw', ['allow', portRule, 'comment', 'L2TP VPN server'], { timeout: 20000 });
+  const portRule = `${spec.port}/tcp`;
+  const opened = await exec('ufw', ['allow', portRule, 'comment', 'SSTP VPN server'], { timeout: 20000 });
   if (!opened.ok) {
     const detail = (opened.stderr || opened.stdout || '').trim().slice(0, 200);
     throw cycleError(500, `ufw gagal membuka ${portRule}${detail ? `: ${detail}` : ''}.`);
   }
-  const subnet = await exec('ufw', ['allow', 'from', spec.network, 'comment', 'Subnet L2TP server'], { timeout: 20000 });
+  const subnet = await exec('ufw', ['allow', 'from', spec.network, 'comment', 'Subnet SSTP server'], { timeout: 20000 });
   if (!subnet.ok) {
     const detail = (subnet.stderr || subnet.stdout || '').trim().slice(0, 200);
     throw cycleError(500, `ufw gagal mengizinkan subnet ${spec.network}${detail ? `: ${detail}` : ''}.`);
   }
-  writeText(PATHS.l2tpServerUfw, `${portRule}\nfrom ${spec.network}\n`);
+  writeText(PATHS.sstpServerUfw, `${portRule}\nfrom ${spec.network}\n`);
 }
 
 function l2tpConfIsServer(deps) {
@@ -2271,7 +2323,7 @@ const TEARDOWN = {
   l2tp: { pkill: ['options.l2tpd.client'] },
   server: { pkill: [] },
   'ovpn-server': { pkill: ['/etc/openvpn/server/raniah-server.conf'] },
-  'l2tp-server': { pkill: ['options.xl2tpd'] },
+  'sstp-server': { pkill: ['options.sstpd', '/opt/raniah-sstp/venv/bin/sstpd'] },
 };
 
 function cycleError(status, message) {
@@ -2280,17 +2332,16 @@ function cycleError(status, message) {
   return error;
 }
 
-function l2tpUnitState(result) {
+function unitStateText(result) {
   return String(result?.stdout || '').trim();
 }
 
-// xl2tpd di Debian adalah unit SysV. `systemctl disable --now` hanya memanggil
-// systemd-sysv-install dan TIDAK menjalankan ExecStop, lalu tetap keluar 0.
-// Tanpa `systemctl stop` + pkill, daemon tetap hidup dan UI terus membaca Aktif.
-async function stopL2tpServer(deps = {}) {
+// sstpd adalah daemon Type=simple. Stop bersih: unit dimatikan, proses yatim dibunuh,
+// port TCP dipastikan lepas, lalu aturan UFW dihapus.
+async function stopSstpServer(deps = {}) {
   const exec = deps.exec || defaultCycleExec;
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const unit = UNITS['l2tp-server'];
+  const unit = UNITS['sstp-server'];
   const notes = [];
   const runQuiet = async (file, args, timeout = 20000) => {
     const result = await exec(file, args, { timeout });
@@ -2305,25 +2356,30 @@ async function stopL2tpServer(deps = {}) {
   await runQuiet('systemctl', ['disable', '--now', unit]);
   await runQuiet('systemctl', ['stop', unit]);
   await runQuiet('systemctl', ['reset-failed', unit], 8000);
-  await runQuiet('pkill', ['-x', 'xl2tpd'], 8000);
-  await runQuiet('pkill', ['-f', 'options.xl2tpd'], 8000);
+  await runQuiet('pkill', ['-f', PATHS.sstpdBin], 8000);
+  await runQuiet('pkill', ['-f', 'options.sstpd'], 8000);
   await runQuiet('systemctl', ['stop', unit]);
   await runQuiet('systemctl', ['reset-failed', unit], 8000);
-  await syncL2tpServerFirewall('down', deps, exec);
+  await syncSstpServerFirewall('down', deps, exec);
   let state = '';
   for (let i = 0; i < IFACE_GONE_POLLS; i += 1) {
     // eslint-disable-next-line no-await-in-loop
     const probe = await exec('systemctl', ['is-active', unit], { timeout: 8000 });
-    state = l2tpUnitState(probe);
-    // Proses nyata yang jadi patokan: proses yatim di luar systemd tetap harus mati.
-    // eslint-disable-next-line no-await-in-loop
-    const alive = await exec('pgrep', ['-x', 'xl2tpd'], { timeout: 5000 });
+    state = unitStateText(probe);
+    let alive = await exec('pgrep', ['-f', PATHS.sstpdBin], { timeout: 5000 });
+    if (alive.ok) {
+      // eslint-disable-next-line no-await-in-loop
+      const ppp = await exec('pgrep', ['-f', 'options.sstpd'], { timeout: 5000 });
+      alive = ppp;
+    }
     if ((state === 'inactive' || state === 'unknown' || state === 'dead') && !alive.ok) {
       return { ok: true, state };
     }
     if (i === 4 || i === 10) {
       // eslint-disable-next-line no-await-in-loop
-      await runQuiet('pkill', ['-x', 'xl2tpd'], 8000);
+      await runQuiet('pkill', ['-f', PATHS.sstpdBin], 8000);
+      // eslint-disable-next-line no-await-in-loop
+      await runQuiet('pkill', ['-f', 'options.sstpd'], 8000);
       // eslint-disable-next-line no-await-in-loop
       await runQuiet('systemctl', ['stop', unit]);
     }
@@ -2333,24 +2389,23 @@ async function stopL2tpServer(deps = {}) {
     }
   }
   const extra = notes.slice(0, 2).join(' | ');
-  throw cycleError(500, `xl2tpd masih ${state || 'active'} setelah stop L2TP Server.${extra ? ` ${extra}` : ''}`);
+  throw cycleError(500, `sstpd masih ${state || 'active'} setelah stop SSTP Server.${extra ? ` ${extra}` : ''}`);
 }
 
-const L2TP_RUN_DIRS = ['/run/xl2tpd', '/var/run/xl2tpd'];
-const L2TP_START_POLLS = 24;
-const L2TP_START_INTERVAL_MS = 250;
+const SSTP_START_POLLS = 24;
+const SSTP_START_INTERVAL_MS = 250;
 
-async function l2tpProcessAlive(exec) {
-  const probe = await exec('pgrep', ['-x', 'xl2tpd'], { timeout: 5000 });
+async function sstpdProcessAlive(exec) {
+  const probe = await exec('pgrep', ['-f', PATHS.sstpdBin], { timeout: 5000 });
   return Boolean(probe.ok);
 }
 
-// xl2tpd listening pada UDP `port`. Dicek lewat `ss -ulpn` (root melihat nama proses).
-async function l2tpPortListening(exec, port) {
-  const probe = await exec('ss', ['-ulpn'], { timeout: 8000 });
+// sstpd listening pada TCP `port`. Dicek lewat `ss -ltnp` (root melihat nama proses).
+async function sstpdPortListening(exec, port) {
+  const probe = await exec('ss', ['-ltnp'], { timeout: 8000 });
   if (!probe.ok) return false;
   const portPattern = new RegExp(`[:\\]]${port}\\s`);
-  return String(probe.stdout || '').split('\n').some((line) => portPattern.test(line) && line.includes('xl2tpd'));
+  return String(probe.stdout || '').split('\n').some((line) => portPattern.test(line) && line.includes('sstpd'));
 }
 
 // Ringkas log mentah jadi satu baris yang muat di popup frontend.
@@ -2359,76 +2414,86 @@ function compactLog(text, maxLines = 6, maxChars = 420) {
   return lines.slice(-maxLines).join(' | ').slice(-maxChars);
 }
 
-async function collectL2tpFailureLog(exec) {
+async function collectSstpFailureLog(exec) {
   const parts = [];
-  const journal = await exec('journalctl', ['-u', 'xl2tpd', '-n', '12', '--no-pager', '-o', 'cat'], { timeout: 8000 });
+  const journal = await exec('journalctl', ['-u', UNITS['sstp-server'], '-n', '12', '--no-pager', '-o', 'cat'], { timeout: 8000 });
   const journalText = compactLog(journal.stdout || journal.stderr);
   if (journalText) parts.push(`journalctl: ${journalText}`);
-  // Uji foreground singkat: xl2tpd -D mencetak alasan gagal (conf salah, fifo tidak bisa dibuat, dll).
-  // Dihentikan lewat timeout bila ternyata bisa jalan, lalu dibersihkan pkill.
-  const trial = await exec('/usr/sbin/xl2tpd', ['-D', '-c', PATHS.l2tpdConf], { timeout: 2500 });
-  const trialText = compactLog(`${trial.stdout || ''}\n${trial.stderr || ''}`);
-  if (trialText) parts.push(`xl2tpd -D: ${trialText}`);
-  await exec('pkill', ['-x', 'xl2tpd'], { timeout: 8000 });
+  // Uji foreground singkat: sstpd mencetak alasan gagal (port terpakai, sertifikat rusak, dll).
+  // Dihentikan lewat timeout bila ternyata bisa jalan.
+  if (fs.existsSync(PATHS.sstpdBin) && fs.existsSync(PATHS.sstpServerUnit)) {
+    const spec = sstpServerFirewallSpec(fs.readFileSync(PATHS.sstpServerUnit, 'utf8'));
+    if (spec) {
+      const trial = await exec(PATHS.sstpdBin, [
+        '-l', '127.0.0.1', '-p', String(spec.port),
+        '-c', PATHS.sstpServerCert, '-k', PATHS.sstpServerKey,
+        '--local', spec.network.replace(/\/\d+$/, '').replace(/\.\d+$/, '.1'),
+        '--pppd', '/usr/sbin/pppd',
+        '--pppd-config', PATHS.sstpServerOptions, '-v', '20',
+      ], { timeout: 2500 });
+      const trialText = compactLog(`${trial.stdout || ''}\n${trial.stderr || ''}`);
+      if (trialText) parts.push(`sstpd: ${trialText}`);
+    }
+  }
+  if (!fs.existsSync(PATHS.sstpdBin)) {
+    parts.push(`${PATHS.sstpdBin} tidak ada. Jalankan install.sh atau deploy/install-vpn-helper.sh.`);
+  }
+  await exec('pkill', ['-f', PATHS.sstpdBin], { timeout: 8000 });
   return parts.join(' || ');
 }
 
-// Start L2TP Server dengan bukti nyata. Unit xl2tpd adalah SysV: `systemctl enable --now` tidak
-// menjalankan daemon, dan `systemctl start` keluar 0 walau /usr/sbin/xl2tpd langsung mati
-// (mis. /run/xl2tpd tidak ada). Sukses hanya bila proses hidup DAN UDP port listening.
-async function startL2tpServer(deps = {}) {
+// Start SSTP Server dengan bukti nyata: proses hidup DAN TCP port listening.
+async function startSstpServer(deps = {}) {
   const exec = deps.exec || defaultCycleExec;
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const readText = deps.readText || defaultReadText;
-  const unit = UNITS['l2tp-server'];
-  const spec = l2tpServerFirewallSpec(readText(PATHS.l2tpdConf));
+  const unit = UNITS['sstp-server'];
+  const spec = sstpServerFirewallSpec(readText(PATHS.sstpServerUnit));
   if (!spec) {
-    throw cycleError(500, 'xl2tpd.conf mode server belum ada. Simpan pengaturan L2TP Server dulu.');
+    throw cycleError(500, 'Unit raniah-sstp-server belum ada. Simpan pengaturan SSTP Server dulu.');
   }
 
-  await exec('mkdir', ['-p', ...L2TP_RUN_DIRS], { timeout: 5000 });
-  // Bersihkan instance lama termasuk proses yatim (mis. `xl2tpd -D` manual di luar systemd).
+  // Bersihkan instance lama termasuk proses yatim (mis. sstpd manual di luar systemd).
   await exec('systemctl', ['stop', unit], { timeout: 20000 });
-  await exec('pkill', ['-x', 'xl2tpd'], { timeout: 8000 });
-  await exec('pkill', ['-f', 'options.xl2tpd'], { timeout: 8000 });
+  await exec('pkill', ['-f', PATHS.sstpdBin], { timeout: 8000 });
+  await exec('pkill', ['-f', 'options.sstpd'], { timeout: 8000 });
   for (let i = 0; i < IFACE_GONE_POLLS; i += 1) {
     // eslint-disable-next-line no-await-in-loop
-    if (!(await l2tpProcessAlive(exec))) break;
+    if (!(await sstpdProcessAlive(exec))) break;
     if (i === 8) {
       // eslint-disable-next-line no-await-in-loop
-      await exec('pkill', ['-9', '-x', 'xl2tpd'], { timeout: 8000 });
+      await exec('pkill', ['-9', '-f', PATHS.sstpdBin], { timeout: 8000 });
     }
     // eslint-disable-next-line no-await-in-loop
     await sleep(IFACE_GONE_INTERVAL_MS);
   }
   await exec('systemctl', ['reset-failed', unit], { timeout: 8000 });
-  await exec('mkdir', ['-p', ...L2TP_RUN_DIRS], { timeout: 5000 });
   await exec('systemctl', ['enable', unit], { timeout: 20000 });
   const started = await exec('systemctl', ['restart', unit], { timeout: 25000 });
 
   let alive = false;
   let listening = false;
-  for (let i = 0; i < L2TP_START_POLLS; i += 1) {
+  for (let i = 0; i < SSTP_START_POLLS; i += 1) {
     // eslint-disable-next-line no-await-in-loop
-    alive = await l2tpProcessAlive(exec);
+    alive = await sstpdProcessAlive(exec);
     // eslint-disable-next-line no-await-in-loop
-    listening = alive && (await l2tpPortListening(exec, spec.port));
+    listening = alive && (await sstpdPortListening(exec, spec.port));
     if (alive && listening) break;
-    if (i < L2TP_START_POLLS - 1) {
+    if (i < SSTP_START_POLLS - 1) {
       // eslint-disable-next-line no-await-in-loop
-      await sleep(L2TP_START_INTERVAL_MS);
+      await sleep(SSTP_START_INTERVAL_MS);
     }
   }
   if (!alive || !listening) {
-    const reason = !alive ? 'proses xl2tpd tidak berjalan' : `xl2tpd tidak listening di UDP ${spec.port}`;
+    const reason = !alive ? 'proses sstpd tidak berjalan' : `sstpd tidak listening di TCP ${spec.port}`;
     const unitDetail = started.ok ? '' : String(started.stderr || started.stdout || '').trim().slice(0, 160);
-    const log = await collectL2tpFailureLog(exec);
+    const log = await collectSstpFailureLog(exec);
     throw cycleError(
       500,
-      `L2TP Server gagal start: ${reason}.${unitDetail ? ` systemctl: ${unitDetail}.` : ''}${log ? ` ${log}` : ''}`,
+      `SSTP Server gagal start: ${reason}.${unitDetail ? ` systemctl: ${unitDetail}.` : ''}${log ? ` ${log}` : ''}`,
     );
   }
-  await syncL2tpServerFirewall('up', deps, exec);
+  await syncSstpServerFirewall('up', deps, exec);
   return { ok: true, port: spec.port };
 }
 
@@ -2459,8 +2524,8 @@ async function cycleVpn(protocol, action, deps = {}) {
   if (!CYCLE_ACTIONS.includes(action)) {
     throw cycleError(400, 'Aksi VPN tidak dikenal.');
   }
-  if (protocol === 'l2tp-server' && (action === 'stop' || action === 'disable')) {
-    await stopL2tpServer(deps);
+  if (protocol === 'sstp-server' && (action === 'stop' || action === 'disable')) {
+    await stopSstpServer(deps);
     return { ok: true, protocol, action };
   }
   const exec = deps.exec || defaultCycleExec;
@@ -2472,8 +2537,8 @@ async function cycleVpn(protocol, action, deps = {}) {
       await cycleVpn(client, 'disable', deps);
     }
   }
-  if (protocol === 'l2tp-server' && (action === 'start' || action === 'restart')) {
-    await startL2tpServer({ ...deps, exec, sleep });
+  if (protocol === 'sstp-server' && (action === 'start' || action === 'restart')) {
+    await startSstpServer({ ...deps, exec, sleep });
     return { ok: true, protocol, action };
   }
   const unit = UNITS[protocol];
@@ -2486,7 +2551,7 @@ async function cycleVpn(protocol, action, deps = {}) {
     await exec('systemctl', [...verb, unit], { timeout: 20000 });
     await exec('systemctl', ['reset-failed', unit], { timeout: 8000 });
     for (const companion of companions) {
-      // xl2tpd milik L2TP Server tidak boleh ikut mati saat client L2TP di-disable.
+      // xl2tpd tidak boleh ikut mati bila xl2tpd.conf masih mode server (sisa konfigurasi lama).
       if (protocol === 'l2tp' && companion === 'xl2tpd' && l2tpConfIsServer(deps)) {
         continue;
       }
@@ -2617,8 +2682,8 @@ module.exports = {
   SERVER_DEFAULT_ADDRESS,
   OVPN_SERVER_DEFAULT_PORT,
   OVPN_SERVER_DEFAULT_NETWORK,
-  L2TP_SERVER_DEFAULT_PORT,
-  L2TP_SERVER_DEFAULT_NETWORK,
+  SSTP_SERVER_DEFAULT_PORT,
+  SSTP_SERVER_DEFAULT_NETWORK,
   HUB_PROTOCOLS,
   cycleVpn,
   validateServer,
@@ -2640,21 +2705,22 @@ module.exports = {
   renderOvpnAuthScript,
   renderOvpnMikrotikScript,
   applyOvpnServerToDisk,
-  validateL2tpServer,
-  validateL2tpPeer,
-  allocateL2tpAddress,
-  renderL2tpServerConf,
-  renderL2tpServerOptions,
-  renderL2tpChapSecrets,
-  renderL2tpServerScript,
+  validateSstpServer,
+  validateSstpPeer,
+  allocateSstpAddress,
+  renderSstpServerUnit,
+  renderSstpServerOptions,
+  renderSstpChapSecrets,
+  renderSstpServerScript,
+  sstpServerFirewallSpec,
   scriptResponse,
   wireguardScriptBundle,
   openvpnScriptBundle,
-  l2tpScriptBundle,
+  sstpServerScriptBundle,
   chrScriptBundle,
-  applyL2tpServerToDisk,
-  stopL2tpServer,
-  startL2tpServer,
+  applySstpServerToDisk,
+  stopSstpServer,
+  startSstpServer,
   generatePresharedKey,
   MIN_ROUTE_PREFIX,
   WG_KEY_RE,

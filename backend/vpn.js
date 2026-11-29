@@ -252,7 +252,7 @@ function parseOvpnStatus(output) {
   return peers;
 }
 
-function parseL2tpServerPeers(output) {
+function parsePppPeers(output) {
   const peers = [];
   const blocks = String(output || '').split(/\n(?=\d+:)/);
   for (const block of blocks) {
@@ -676,13 +676,13 @@ function createVpnService(overrides = {}) {
       server_active: false,
     };
     const hubLife = async (protocol) => ['active', 'activating', 'reloading'].includes(await unitState(protocol));
-    let l2tpServerUp = false;
+    let sstpServerUp = false;
     try {
-      l2tpServerUp = await l2tpServerRunning();
+      sstpServerUp = await sstpServerRunning();
     } catch {
-      l2tpServerUp = false;
+      sstpServerUp = false;
     }
-    status.server_active = (await hubLife('server')) || (await hubLife('ovpn-server')) || l2tpServerUp;
+    status.server_active = (await hubLife('server')) || (await hubLife('ovpn-server')) || sstpServerUp;
     if (!activeProtocol) {
       status.failed = vpnFailedProtocols(states);
       status.ping = emptyPing();
@@ -853,7 +853,7 @@ function createVpnService(overrides = {}) {
       // Client tidak boleh bersamaan dengan hub. Matikan ketiga VPN Server.
       await cleanCycle('server', 'disable');
       await cleanCycle('ovpn-server', 'disable');
-      await cleanCycle('l2tp-server', 'disable');
+      await cleanCycle('sstp-server', 'disable');
       await ensureDevices(protocol);
       await applyConfig(protocol, cfg);
       await stopOthers(protocol);
@@ -1128,42 +1128,39 @@ function createVpnService(overrides = {}) {
     });
   }
 
-  async function applyL2tpServer(server, peers) {
+  function sstpServerInstalled() {
+    return existsSync(vpnConfig.PATHS.sstpdBin) && findBinary('pppd');
+  }
+
+  async function applySstpServer(server, peers) {
     if (isRoot) {
       try {
-        vpnConfig.applyL2tpServerToDisk(server, peers);
+        vpnConfig.applySstpServerToDisk(server, peers);
       } catch (error) {
         if (error.status) {
           throw error;
         }
-        throw httpError(500, `Gagal menulis konfigurasi L2TP Server: ${String(error.message).slice(0, 240)}`);
+        throw httpError(500, `Gagal menulis konfigurasi SSTP Server: ${String(error.message).slice(0, 240)}`);
       }
       return;
     }
-    await runHelper(['apply-l2tp-server'], {
+    await runHelper(['apply-sstp-server'], {
       input: JSON.stringify({ server, peers }),
       timeout: 60000,
-    }, 'Gagal menulis konfigurasi L2TP Server:');
+    }, 'Gagal menulis konfigurasi SSTP Server:');
   }
 
-  function l2tpConfIsServerMode() {
-    return /^\[lns default\]\s*$/m.test(String(readText(vpnConfig.PATHS.l2tpdConf) || ''));
+  // Sumber kebenaran: proses sstpd benar-benar hidup (unit bisa "active" walau daemon langsung mati).
+  async function sstpServerRunning() {
+    const probe = await run('pgrep', ['-f', vpnConfig.PATHS.sstpdBin], { timeout: 5000 });
+    return Boolean(probe.ok);
   }
 
-  // Sumber kebenaran: proses xl2tpd benar-benar hidup. `systemctl is-active xl2tpd` tidak bisa
-  // dipercaya (unit SysV: bisa active tanpa daemon, atau inactive padahal daemon yatim hidup).
-  async function l2tpServerRunning() {
-    const probe = await run('pgrep', ['-x', 'xl2tpd'], { timeout: 5000 });
-    return Boolean(probe.ok) && l2tpConfIsServerMode();
-  }
-
-  async function getL2tpServerStatus() {
-    const life = await unitState('l2tp-server');
-    // Aktif hanya bila proses xl2tpd hidup DAN conf mode server ([lns default]).
-    // xl2tpd mode klien ([lac raniah-l2tp]) atau proses mati wajib tampil Mati.
-    const active = await l2tpServerRunning();
+  async function getSstpServerStatus() {
+    const life = await unitState('sstp-server');
+    const active = await sstpServerRunning();
     const status = {
-      state: active ? 'active' : 'inactive',
+      state: active ? 'active' : (life === 'failed' ? 'failed' : 'inactive'),
       unit: life,
       ip: null,
       rx_bytes: 0,
@@ -1174,7 +1171,7 @@ function createVpnService(overrides = {}) {
       return status;
     }
     const addr = await run('ip', ['-4', 'addr', 'show'], { timeout: 8000 });
-    const live = parseL2tpServerPeers(addr.ok ? addr.stdout : '');
+    const live = parsePppPeers(addr.ok ? addr.stdout : '');
     status.ip = live.find((peer) => peer.local)?.local || null;
     status.peers = live.map((peer) => {
       const rx = readIfaceCounter(peer.iface, 'rx');
@@ -1186,60 +1183,59 @@ function createVpnService(overrides = {}) {
     return status;
   }
 
-  async function syncL2tpServer(server, peers) {
+  async function syncSstpServer(server, peers) {
     return exclusive(async () => {
-      await applyL2tpServer(server, peers);
-      if (await l2tpServerRunning()) {
-        await cleanCycle('l2tp-server', 'restart');
+      await applySstpServer(server, peers);
+      if (await sstpServerRunning()) {
+        await cleanCycle('sstp-server', 'restart');
       }
-      return getL2tpServerStatus();
+      return getSstpServerStatus();
     });
   }
 
-  async function controlL2tpServer(action, server, peers) {
+  async function controlSstpServer(action, server, peers) {
     if (!['enable', 'disable', 'restart'].includes(action)) {
       throw httpError(400, 'Aksi server harus enable, disable, atau restart.');
     }
     return exclusive(async () => {
       if (action !== 'disable') {
         if (!server?.public_endpoint) {
-          throw httpError(400, 'Isi Endpoint Publik sebelum mengaktifkan L2TP Server.');
+          throw httpError(400, 'Isi Endpoint Publik sebelum mengaktifkan SSTP Server.');
         }
-        const tools = toolsInfo();
-        if (!tools.l2tp.installed) {
-          throw httpError(503, `Paket L2TP belum terpasang. Jalankan: ${tools.l2tp.hint}`);
+        if (!sstpServerInstalled()) {
+          throw httpError(503, `sstpd belum terpasang. Jalankan install.sh atau deploy/install-vpn-helper.sh untuk memasang SSTP Server.`);
         }
-        await applyL2tpServer(server, peers);
+        await applySstpServer(server, peers);
       }
       if (action === 'disable') {
-        await stopL2tpServerClean();
-        const status = await getL2tpServerStatus();
+        await stopSstpServerClean();
+        const status = await getSstpServerStatus();
         if (status.state === 'active') {
-          throw httpError(500, 'L2TP Server masih aktif setelah perintah matikan.');
+          throw httpError(500, 'SSTP Server masih aktif setelah perintah matikan.');
         }
         return status;
       }
       const cycleAction = action === 'enable' ? 'start' : action;
-      await cleanCycle('l2tp-server', cycleAction);
-      const status = await getL2tpServerStatus();
+      await cleanCycle('sstp-server', cycleAction);
+      const status = await getSstpServerStatus();
       if (status.state !== 'active') {
-        // Jangan lapor sukses bila proses xl2tpd tidak terbukti hidup.
-        throw httpError(500, 'L2TP Server belum aktif: proses xl2tpd tidak terdeteksi setelah start. Cek: journalctl -u xl2tpd -n 30 --no-pager');
+        // Jangan lapor sukses bila proses sstpd tidak terbukti hidup.
+        throw httpError(500, `SSTP Server belum aktif: proses sstpd tidak terdeteksi setelah start. Cek: journalctl -u ${UNITS['sstp-server']} -n 30 --no-pager`);
       }
       return status;
     });
   }
 
-  async function stopL2tpServerClean() {
+  async function stopSstpServerClean() {
     if (isRoot) {
       try {
-        await vpnConfig.stopL2tpServer({ exec: run, sleep, readText, writeText });
+        await vpnConfig.stopSstpServer({ exec: run, sleep, readText, writeText });
       } catch (error) {
-        throw httpError(error.status || 500, error.message || 'Gagal mematikan L2TP Server.');
+        throw httpError(error.status || 500, error.message || 'Gagal mematikan SSTP Server.');
       }
       return;
     }
-    await runHelper(['stop-l2tp-server'], { timeout: 60000 }, 'Gagal mematikan L2TP Server.');
+    await runHelper(['stop-sstp-server'], { timeout: 60000 }, 'Gagal mematikan SSTP Server.');
   }
 
   async function readOvpnCa() {
@@ -1253,7 +1249,7 @@ function createVpnService(overrides = {}) {
   return {
     getStatus, connect, disconnect, restart, applyConfig, applyServer, syncServer, controlServer, getServerStatus,
     applyOvpnServer, syncOvpnServer, controlOvpnServer, getOvpnServerStatus, readOvpnCa,
-    applyL2tpServer, syncL2tpServer, controlL2tpServer, getL2tpServerStatus,
+    applySstpServer, syncSstpServer, controlSstpServer, getSstpServerStatus,
     toolsInfo, measurePing, isRoot,
   };
 }
@@ -1955,19 +1951,19 @@ async function chrNasScript(pool, id) {
   };
 }
 
-async function ensureL2tpServerTables(pool) {
+async function ensureSstpServerTables(pool) {
   await pool.query(
-    `CREATE TABLE IF NOT EXISTS vpn_l2tp_server (
+    `CREATE TABLE IF NOT EXISTS vpn_sstp_server (
       id INT PRIMARY KEY,
       public_endpoint VARCHAR(255) NOT NULL DEFAULT '',
-      listen_port INT NOT NULL DEFAULT 1701,
+      listen_port INT NOT NULL DEFAULT 443,
       network VARCHAR(32) NOT NULL DEFAULT '10.222.0.0/24',
       updated_by VARCHAR(50) DEFAULT NULL,
       updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`,
   );
   await pool.query(
-    `CREATE TABLE IF NOT EXISTS vpn_l2tp_peers (
+    `CREATE TABLE IF NOT EXISTS vpn_sstp_peers (
       id INT AUTO_INCREMENT PRIMARY KEY,
       name VARCHAR(64) NOT NULL,
       username VARCHAR(32) NOT NULL UNIQUE,
@@ -1978,10 +1974,10 @@ async function ensureL2tpServerTables(pool) {
       updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`,
   );
-  await pool.query('ALTER TABLE vpn_l2tp_peers ADD COLUMN IF NOT EXISTS radius_secret VARCHAR(64) NULL');
+  await pool.query('ALTER TABLE vpn_sstp_peers ADD COLUMN IF NOT EXISTS radius_secret VARCHAR(64) NULL');
 }
 
-function l2tpPeerRow(row) {
+function sstpPeerRow(row) {
   return {
     id: Number(row.id),
     name: row.name,
@@ -1993,42 +1989,42 @@ function l2tpPeerRow(row) {
   };
 }
 
-async function loadL2tpServer(pool) {
-  await ensureL2tpServerTables(pool);
-  const [servers] = await pool.query('SELECT id, public_endpoint, listen_port, network FROM vpn_l2tp_server WHERE id = 1');
+async function loadSstpServer(pool) {
+  await ensureSstpServerTables(pool);
+  const [servers] = await pool.query('SELECT id, public_endpoint, listen_port, network FROM vpn_sstp_server WHERE id = 1');
   let server = servers[0];
   if (!server) {
     await pool.execute(
-      'INSERT INTO vpn_l2tp_server (id, public_endpoint, listen_port, network) VALUES (1, ?, ?, ?)',
-      ['', vpnConfig.L2TP_SERVER_DEFAULT_PORT, vpnConfig.L2TP_SERVER_DEFAULT_NETWORK],
+      'INSERT INTO vpn_sstp_server (id, public_endpoint, listen_port, network) VALUES (1, ?, ?, ?)',
+      ['', vpnConfig.SSTP_SERVER_DEFAULT_PORT, vpnConfig.SSTP_SERVER_DEFAULT_NETWORK],
     );
     server = {
       public_endpoint: '',
-      listen_port: vpnConfig.L2TP_SERVER_DEFAULT_PORT,
-      network: vpnConfig.L2TP_SERVER_DEFAULT_NETWORK,
+      listen_port: vpnConfig.SSTP_SERVER_DEFAULT_PORT,
+      network: vpnConfig.SSTP_SERVER_DEFAULT_NETWORK,
     };
   }
   const [peerRows] = await pool.query(
-    'SELECT id, name, username, password, address, radius_secret, enabled FROM vpn_l2tp_peers ORDER BY id',
+    'SELECT id, name, username, password, address, radius_secret, enabled FROM vpn_sstp_peers ORDER BY id',
   );
-  const peers = (peerRows || []).map(l2tpPeerRow);
-  const filled = await fillRadiusSecrets(pool, 'vpn_l2tp_peers', peers);
+  const peers = (peerRows || []).map(sstpPeerRow);
+  const filled = await fillRadiusSecrets(pool, 'vpn_sstp_peers', peers);
   if (filled) {
     for (const peer of peers) {
-      await radiusNas.syncVpnPeer(pool, { kind: 'l2tp', peer });
+      await radiusNas.syncVpnPeer(pool, { kind: 'sstp', peer });
     }
   }
   return {
     server: {
       public_endpoint: server.public_endpoint || '',
-      listen_port: Number(server.listen_port) || vpnConfig.L2TP_SERVER_DEFAULT_PORT,
-      network: server.network || vpnConfig.L2TP_SERVER_DEFAULT_NETWORK,
+      listen_port: Number(server.listen_port) || vpnConfig.SSTP_SERVER_DEFAULT_PORT,
+      network: server.network || vpnConfig.SSTP_SERVER_DEFAULT_NETWORK,
     },
     peers,
   };
 }
 
-function presentL2tpServer(bundle, live) {
+function presentSstpServer(bundle, live) {
   const byAddress = new Map((live?.peers || []).map((peer) => [peer.address, peer]));
   const peers = bundle.peers.map((peer) => {
     const livePeer = byAddress.get(peer.address);
@@ -2048,7 +2044,7 @@ function presentL2tpServer(bundle, live) {
   });
   let serverIp = '10.222.0.1';
   try {
-    serverIp = vpnConfig.validateL2tpServer(bundle.server, { avoidCidrs: [] }).server_ip;
+    serverIp = vpnConfig.validateSstpServer(bundle.server, { avoidCidrs: [] }).server_ip;
   } catch {
     serverIp = '10.222.0.1';
   }
@@ -2065,7 +2061,7 @@ function presentL2tpServer(bundle, live) {
   };
 }
 
-function assertL2tpPeersFit(server, peers) {
+function assertSstpPeersFit(server, peers) {
   const net = vpnConfig.parseCidr(server.network, { minPrefix: 16 });
   for (const peer of peers) {
     const ip = vpnConfig.parseIPv4(String(peer.address || '').split('/')[0]);
@@ -2078,54 +2074,54 @@ function assertL2tpPeersFit(server, peers) {
   }
 }
 
-async function saveL2tpServerSettings(pool, input, username) {
-  const current = await loadL2tpServer(pool);
+async function saveSstpServerSettings(pool, input, username) {
+  const current = await loadSstpServer(pool);
   const wg = await loadServer(pool);
   const ovpn = await loadOvpnServer(pool);
-  const server = vpnConfig.validateL2tpServer(
+  const server = vpnConfig.validateSstpServer(
     { ...current.server, ...input },
     { avoidCidrs: [wg.server.address, ovpn.server.network, '10.210.0.0/24'] },
   );
-  assertL2tpPeersFit(server, current.peers);
+  assertSstpPeersFit(server, current.peers);
   await pool.execute(
-    'UPDATE vpn_l2tp_server SET public_endpoint = ?, listen_port = ?, network = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1',
+    'UPDATE vpn_sstp_server SET public_endpoint = ?, listen_port = ?, network = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1',
     [server.public_endpoint, server.listen_port, server.network, username || null],
   );
-  return loadL2tpServer(pool);
+  return loadSstpServer(pool);
 }
 
-async function addL2tpPeer(pool, input) {
-  const current = await loadL2tpServer(pool);
-  const peer = vpnConfig.validateL2tpPeer(input, null);
+async function addSstpPeer(pool, input) {
+  const current = await loadSstpServer(pool);
+  const peer = vpnConfig.validateSstpPeer(input, null);
   if (current.peers.some((item) => item.username === peer.username)) {
     const error = new Error('Username ini sudah terdaftar.');
     error.status = 400;
     error.field = 'username';
     throw error;
   }
-  const address = vpnConfig.allocateL2tpAddress(current.server.network, current.peers.map((item) => item.address));
+  const address = vpnConfig.allocateSstpAddress(current.server.network, current.peers.map((item) => item.address));
   const radiusSecret = vpnConfig.generateRadiusSecret();
   const [header] = await pool.execute(
-    'INSERT INTO vpn_l2tp_peers (name, username, password, address, radius_secret, enabled) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO vpn_sstp_peers (name, username, password, address, radius_secret, enabled) VALUES (?, ?, ?, ?, ?, ?)',
     [peer.name, peer.username, peer.password, address, radiusSecret, peer.enabled ? 1 : 0],
   );
-  const bundle = await loadL2tpServer(pool);
+  const bundle = await loadSstpServer(pool);
   const created = bundle.peers.find((item) => item.id === Number(header.insertId));
   if (created) {
-    await radiusNas.syncVpnPeer(pool, { kind: 'l2tp', peer: created });
+    await radiusNas.syncVpnPeer(pool, { kind: 'sstp', peer: created });
   }
   return { id: Number(header.insertId), bundle };
 }
 
-async function updateL2tpPeer(pool, id, input) {
-  const current = await loadL2tpServer(pool);
+async function updateSstpPeer(pool, id, input) {
+  const current = await loadSstpServer(pool);
   const existing = current.peers.find((item) => item.id === id);
   if (!existing) {
     const error = new Error('Peer tidak ditemukan.');
     error.status = 404;
     throw error;
   }
-  const peer = vpnConfig.validateL2tpPeer({ ...existing, ...input, password: input.password }, existing);
+  const peer = vpnConfig.validateSstpPeer({ ...existing, ...input, password: input.password }, existing);
   if (current.peers.some((item) => item.id !== id && item.username === peer.username)) {
     const error = new Error('Username ini sudah terdaftar.');
     error.status = 400;
@@ -2136,37 +2132,37 @@ async function updateL2tpPeer(pool, id, input) {
     ? existing.radius_secret
     : vpnConfig.generateRadiusSecret();
   await pool.execute(
-    'UPDATE vpn_l2tp_peers SET name = ?, username = ?, password = ?, radius_secret = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+    'UPDATE vpn_sstp_peers SET name = ?, username = ?, password = ?, radius_secret = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
     [peer.name, peer.username, peer.password, radiusSecret, peer.enabled ? 1 : 0, id],
   );
-  const bundle = await loadL2tpServer(pool);
+  const bundle = await loadSstpServer(pool);
   const saved = bundle.peers.find((item) => item.id === id);
   if (saved) {
-    await radiusNas.syncVpnPeer(pool, { kind: 'l2tp', peer: saved });
+    await radiusNas.syncVpnPeer(pool, { kind: 'sstp', peer: saved });
   }
   return bundle;
 }
 
-async function deleteL2tpPeer(pool, id) {
-  const current = await loadL2tpServer(pool);
+async function deleteSstpPeer(pool, id) {
+  const current = await loadSstpServer(pool);
   if (!current.peers.some((item) => item.id === id)) {
     const error = new Error('Peer tidak ditemukan.');
     error.status = 404;
     throw error;
   }
-  await pool.execute('DELETE FROM vpn_l2tp_peers WHERE id = ?', [id]);
-  await radiusNas.forgetVpnPeer(pool, { kind: 'l2tp', peerId: id });
-  return loadL2tpServer(pool);
+  await pool.execute('DELETE FROM vpn_sstp_peers WHERE id = ?', [id]);
+  await radiusNas.forgetVpnPeer(pool, { kind: 'sstp', peerId: id });
+  return loadSstpServer(pool);
 }
 
-function l2tpServerScript(bundle, id) {
+function sstpServerScript(bundle, id) {
   const peer = bundle.peers.find((item) => item.id === id);
   if (!peer) {
     const error = new Error('Peer tidak ditemukan.');
     error.status = 404;
     throw error;
   }
-  return vpnConfig.l2tpScriptBundle(bundle.server, peer);
+  return vpnConfig.sstpServerScriptBundle(bundle.server, peer);
 }
 
 function ovpnServerScript(bundle, id) {
@@ -2191,7 +2187,7 @@ module.exports = {
   parseWgDump,
   parseWgServerDump,
   parseOvpnStatus,
-  parseL2tpServerPeers,
+  parsePppPeers,
   hijacksDefaultRoute,
   hostOf,
   isSafePingTarget,
@@ -2222,14 +2218,14 @@ module.exports = {
   updateOvpnPeer,
   deleteOvpnPeer,
   ovpnServerScript,
-  ensureL2tpServerTables,
-  loadL2tpServer,
-  presentL2tpServer,
-  saveL2tpServerSettings,
-  addL2tpPeer,
-  updateL2tpPeer,
-  deleteL2tpPeer,
-  l2tpServerScript,
+  ensureSstpServerTables,
+  loadSstpServer,
+  presentSstpServer,
+  saveSstpServerSettings,
+  addSstpPeer,
+  updateSstpPeer,
+  deleteSstpPeer,
+  sstpServerScript,
   listChrNas,
   addChrNas,
   updateChrNas,

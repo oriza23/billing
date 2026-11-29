@@ -5,7 +5,7 @@ import api from './api/axios.js'
 import { fireError, fireSuccess } from './swals.js'
 import { showVpnScriptModal } from './vpnScript.js'
 
-const API = '/sistem/vpn/server/l2tp'
+const API = '/sistem/vpn/server/sstp'
 const CARD = 'mt-6 rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900'
 const LABEL = 'text-xs font-bold text-slate-600 dark:text-gray-400'
 const INPUT = 'h-11 w-full rounded-lg border border-gray-300 bg-white px-3 text-sm text-slate-800 outline-none transition-colors placeholder:text-gray-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-600 dark:bg-slate-950 dark:text-gray-100'
@@ -30,9 +30,9 @@ function formatBytes(value) {
   return `${size.toFixed(size >= 10 ? 0 : 1)} ${units[index]}`
 }
 
-function VpnL2tpServer() {
+function VpnSstpServer() {
   const [data, setData] = useState(null)
-  const [form, setForm] = useState({ public_endpoint: '', listen_port: '1701', network: '10.222.0.0/24' })
+  const [form, setForm] = useState({ public_endpoint: '', listen_port: '443', network: '10.222.0.0/24' })
   const [peer, setPeer] = useState({ name: '', username: '', password: '' })
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -44,12 +44,12 @@ function VpnL2tpServer() {
       if (fillForm && body?.server) {
         setForm({
           public_endpoint: body.server.public_endpoint || '',
-          listen_port: String(body.server.listen_port || 1701),
+          listen_port: String(body.server.listen_port || 443),
           network: body.server.network || '10.222.0.0/24',
         })
       }
     } catch (err) {
-      fireError({ title: 'Gagal memuat L2TP Server', text: err.response?.data?.message || 'Server tidak menjawab.' })
+      fireError({ title: 'Gagal memuat SSTP Server', text: err.response?.data?.message || 'Server tidak menjawab.' })
     } finally {
       setLoading(false)
     }
@@ -76,7 +76,7 @@ function VpnL2tpServer() {
         network: form.network.trim(),
       })
       setData(body)
-      await fireSuccess({ title: 'Tersimpan', text: body.message || 'Pengaturan L2TP disimpan.' })
+      await fireSuccess({ title: 'Tersimpan', text: body.message || 'Pengaturan SSTP disimpan.' })
     } catch (err) {
       fireError({ title: 'Gagal menyimpan', text: err.response?.data?.message || 'Periksa endpoint, port, dan subnet.' })
     } finally {
@@ -86,14 +86,14 @@ function VpnL2tpServer() {
 
   async function control(action) {
     const titles = {
-      enable: 'Aktifkan L2TP Server?',
-      disable: 'Matikan L2TP Server?',
-      restart: 'Restart L2TP Server?',
+      enable: 'Aktifkan SSTP Server?',
+      disable: 'Matikan SSTP Server?',
+      restart: 'Restart SSTP Server?',
     }
     const texts = {
       enable: 'VPN Client yang sedang tersambung akan diputus. WireGuard Server dan OpenVPN Server tetap boleh hidup.',
-      disable: 'Port UDP dan subnet L2TP ditutup di firewall. Peer MikroTik akan terputus.',
-      restart: 'Tunnel L2TP diputus sebentar lalu dihidupkan lagi. WireGuard Server dan OpenVPN Server tidak dimatikan.',
+      disable: 'Port TCP dan subnet SSTP ditutup di firewall. Peer MikroTik akan terputus.',
+      restart: 'Tunnel SSTP diputus sebentar lalu dihidupkan lagi. WireGuard Server dan OpenVPN Server tidak dimatikan.',
     }
     const confirm = await Swal.fire({
       title: titles[action],
@@ -108,15 +108,15 @@ function VpnL2tpServer() {
     try {
       const { data: body } = await api.post(`${API}/action`, { action })
       if (action === 'disable' && (body?.status?.state === 'active' || body?.status?.state === 'starting')) {
-        const message = body?.message || 'L2TP Server masih aktif setelah perintah matikan.'
+        const message = body?.message || 'SSTP Server masih aktif setelah perintah matikan.'
         fireError({ title: 'Gagal mematikan', text: message })
         setData(body)
         return
       }
       setData(body)
-      await fireSuccess({ title: 'Selesai', text: body.message || 'L2TP Server diperbarui.' })
+      await fireSuccess({ title: 'Selesai', text: body.message || 'SSTP Server diperbarui.' })
     } catch (err) {
-      fireError({ title: 'Gagal', text: err.response?.data?.message || 'Aksi L2TP Server gagal.' })
+      fireError({ title: 'Gagal', text: err.response?.data?.message || 'Aksi SSTP Server gagal.' })
     } finally {
       setBusy(false)
     }
@@ -181,7 +181,7 @@ function VpnL2tpServer() {
       const { data: body } = await api.get(`${API}/peers/${row.id}/script`)
       const shown = await showVpnScriptModal({
         title: `Script MikroTik · ${row.name}`,
-        subtitle: 'L2TP tanpa IPsec untuk RouterOS v6 dan v7. Baris RADIUS dan route ke subnet VPN sudah aktif, dan secret-nya sudah tersinkron dengan FreeRADIUS billing.',
+        subtitle: 'SSTP (TLS, TCP) untuk RouterOS v6 dan v7. Sertifikat server self-signed. Baris RADIUS dan route ke subnet VPN sudah aktif, dan secret-nya sudah tersinkron dengan FreeRADIUS billing.',
         body,
       })
       if (!shown) throw new Error('Server tidak mengirim isi script.')
@@ -201,7 +201,7 @@ function VpnL2tpServer() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <Server size={22} className="text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
-            <h2 className="m-0 text-lg font-bold text-slate-900 dark:text-gray-100">Status L2TP</h2>
+            <h2 className="m-0 text-lg font-bold text-slate-900 dark:text-gray-100">Status SSTP</h2>
           </div>
           <span className={`rounded-full px-3 py-1 text-xs font-bold ${active ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-gray-300'}`}>
             {loading ? 'Memuat...' : active ? 'Aktif' : 'Mati'}
@@ -213,8 +213,8 @@ function VpnL2tpServer() {
             <dd className="mt-1 font-mono text-slate-800 dark:text-gray-100">{data?.server?.server_ip || '10.222.0.1'}</dd>
           </div>
           <div>
-            <dt className={LABEL}>Port UDP</dt>
-            <dd className="mt-1 font-mono text-slate-800 dark:text-gray-100">{data?.server?.listen_port || 1701}</dd>
+            <dt className={LABEL}>Port TCP</dt>
+            <dd className="mt-1 font-mono text-slate-800 dark:text-gray-100">{data?.server?.listen_port || 443}</dd>
           </div>
           <div>
             <dt className={LABEL}>Peer online</dt>
@@ -248,7 +248,7 @@ function VpnL2tpServer() {
             <input className={`${INPUT} mt-1 font-mono`} value={form.public_endpoint} onChange={(event) => setForm((prev) => ({ ...prev, public_endpoint: event.target.value }))} placeholder="vpn.contoh.net atau 203.0.113.10" autoComplete="off" spellCheck={false} />
           </label>
           <label className="block">
-            <span className={LABEL}>Port UDP</span>
+            <span className={LABEL}>Port TCP</span>
             <input className={`${INPUT} mt-1 font-mono`} inputMode="numeric" value={form.listen_port} onChange={(event) => setForm((prev) => ({ ...prev, listen_port: event.target.value }))} />
           </label>
           <label className="block">
@@ -257,7 +257,7 @@ function VpnL2tpServer() {
           </label>
         </div>
         <p className="mt-3 mb-0 text-xs text-slate-500 dark:text-gray-400">
-          L2TP murni tanpa IPsec. IP server 10.222.0.1, IP NAS mulai 10.222.0.2. Subnet ini terpisah dari WireGuard 10.220.0.0/24 dan OpenVPN 10.221.0.0/24.
+          SSTP (TLS di atas TCP, port 443) dengan sertifikat self-signed. IP server 10.222.0.1, IP NAS mulai 10.222.0.2. Subnet ini terpisah dari WireGuard 10.220.0.0/24 dan OpenVPN 10.221.0.0/24.
         </p>
         <button type="submit" className={`${BTN_PRIMARY} mt-4`} disabled={loading || busy}>
           <Save size={16} aria-hidden="true" />
@@ -266,7 +266,7 @@ function VpnL2tpServer() {
       </form>
 
       <form className={CARD} onSubmit={addPeer}>
-        <h2 className="m-0 text-lg font-bold text-slate-900 dark:text-gray-100">Peer L2TP</h2>
+        <h2 className="m-0 text-lg font-bold text-slate-900 dark:text-gray-100">Peer SSTP</h2>
         <div className="mt-4 grid gap-4 sm:grid-cols-3">
           <label className="block">
             <span className={LABEL}>Nama router</span>
@@ -343,4 +343,4 @@ function VpnL2tpServer() {
   )
 }
 
-export default VpnL2tpServer
+export default VpnSstpServer

@@ -4,6 +4,7 @@ import Swal from 'sweetalert2'
 import api from './api/axios.js'
 import { fireError, fireSuccess } from './swals.js'
 import { showVpnScriptModal } from './vpnScript.js'
+import PeerStatusBadge from './PeerStatusBadge.jsx'
 
 const API = '/sistem/vpn/server/sstp'
 const CARD = 'mt-6 rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900'
@@ -312,7 +313,7 @@ function VpnSstpServer() {
                   <td className="py-3 pr-3 font-mono text-xs">{row.username}</td>
                   <td className="py-3 pr-3 font-mono">{row.address}</td>
                   <td className="py-3 pr-3">
-                    {!row.enabled ? 'Nonaktif' : row.online ? 'Online' : 'Offline'}
+                    <PeerStatusBadge enabled={row.enabled} online={row.online} />
                   </td>
                   <td className="py-3 pr-3 font-mono text-xs">{formatBytes(row.rx_bytes)} / {formatBytes(row.tx_bytes)}</td>
                   <td className="py-3">

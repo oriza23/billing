@@ -6,6 +6,7 @@ import { fireError, fireSuccess } from './swals.js'
 import { showVpnScriptModal } from './vpnScript.js'
 import VpnOvpnServer from './VpnOvpnServer.jsx'
 import VpnSstpServer from './VpnSstpServer.jsx'
+import PeerStatusBadge from './PeerStatusBadge.jsx'
 
 const API = '/sistem/vpn/server'
 const CARD = 'mt-6 rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900'
@@ -344,9 +345,7 @@ function VpnServer() {
                   </td>
                   <td className="px-2 py-3 font-mono text-slate-800 dark:text-gray-100">{peer.address}</td>
                   <td className="px-2 py-3">
-                    <span className={peer.online ? 'font-bold text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-gray-400'}>
-                      {peer.enabled ? (peer.online ? 'Online' : 'Offline') : 'Nonaktif'}
-                    </span>
+                    <PeerStatusBadge enabled={peer.enabled} online={peer.online} />
                   </td>
                   <td className="px-2 py-3 text-slate-600 dark:text-gray-300">{ageLabel(peer.handshake_age_seconds)}</td>
                   <td className="px-2 py-3 text-slate-600 dark:text-gray-300">{formatBytes(peer.rx_bytes)} / {formatBytes(peer.tx_bytes)}</td>

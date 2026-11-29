@@ -248,7 +248,7 @@ Catatan keamanan tambahan:
 
 ### Firewall (UFW)
 
-Koneksi VPN keluar (server sebagai client ke CHR) tidak butuh aturan karena kebijakan outgoing `allow`. Port VPN Server (WireGuard, OpenVPN, L2TP) dibuka agar router MikroTik dapat terhubung ke server ini. `install.sh` menyetel UFW ke daftar berikut:
+Koneksi VPN keluar (server sebagai client ke CHR) tidak butuh aturan karena kebijakan outgoing `allow`. Port VPN Server (WireGuard dan SSTP) dibuka agar router MikroTik dapat terhubung ke server ini. `install.sh` menyetel UFW ke daftar berikut:
 
 | Aturan | Keterangan |
 |--------|------------|
@@ -256,11 +256,11 @@ Koneksi VPN keluar (server sebagai client ke CHR) tidak butuh aturan karena kebi
 | `5000/tcp` | Billing web (`APP_PORT`) |
 | `80/tcp`, `443/tcp` | Hanya bila `USE_NGINX=1` |
 | `1812/udp`, `1813/udp` | FreeRADIUS auth dan acct |
-| `51820/udp`, `1194/udp`, `1701/udp` | VPN Server: WireGuard, OpenVPN, L2TP |
+| `51820/udp`, `443/tcp` | VPN Server: WireGuard dan SSTP |
 | `7547/tcp`, `7567/tcp`, `3000/tcp` | GenieACS CWMP, File Server, UI (persiapan; port NBI 7557 tertutup kecuali `GENIEACS_OPEN_NBI=1`) |
 | `from <VPN_SUBNET>` | Semua port dari subnet tunnel VPN (default `10.210.0.0/24`) |
 
-Kebijakan bawaan: `deny incoming`, `allow outgoing`. Installer hanya menambah aturan dan tidak menghapus aturan yang sudah ada. Pada server lama, hapus sisa uji coba secara manual, mis. `sudo ufw delete allow 1194/udp`, lalu cek `sudo ufw status numbered`.
+Kebijakan bawaan: `deny incoming`, `allow outgoing`. Installer hanya menambah aturan dan tidak menghapus aturan yang sudah ada. Pada server lama, hapus sisa uji coba secara manual, mis. `sudo ufw delete allow 1194/tcp`, lalu cek `sudo ufw status numbered`.
 
 ### Pasca-instalasi
 
@@ -330,12 +330,11 @@ Buka di firewall input CHR: `udp/1701` (L2TP), serta `udp/500`, `udp/4500`, dan 
 
 ### VPN Server Mandiri (NAS → billing)
 
-Selain menjadi client, server billing dapat menjadi **VPN Server** sendiri sehingga MikroTik NAS dial-in langsung ke billing tanpa CHR (menu **Sistem → Koneksi VPN → VPN Server**). Tiga tab tersedia: **WireGuard Server**, **OpenVPN Server**, dan **SSTP Server**. L2TP Server sudah **diganti SSTP Server** karena lebih mudah menembus firewall (TCP 443, TLS) dan tidak butuh IPsec. Satu client VPN tidak boleh aktif bersamaan dengan server; menghubungkan server otomatis mematikan client.
+Selain menjadi client, server billing dapat menjadi **VPN Server** sendiri sehingga MikroTik NAS dial-in langsung ke billing tanpa CHR (menu **Sistem → Koneksi VPN → VPN Server**). Dua tab tersedia: **WireGuard Server** dan **SSTP Server**. L2TP Server dan OpenVPN Server sudah dihapus; SSTP dipakai karena lebih mudah menembus firewall (TCP 443, TLS) dan tidak butuh IPsec. Satu client VPN tidak boleh aktif bersamaan dengan server; menghubungkan server otomatis mematikan client.
 
 | Tab | Interface | Port | Catatan |
 |-----|-----------|------|---------|
 | WireGuard Server | `wg-server` | UDP 51820 | Hanya RouterOS v7 |
-| OpenVPN Server | `tun-ovpn-srv` | TCP 1194 | Untuk RouterOS v6 (wajib `/dev/net/tun`) |
 | SSTP Server | `pppN` | TCP 443 | RouterOS v6 dan v7 (wajib `/dev/ppp`) |
 
 Hal penting SSTP Server:
@@ -348,7 +347,7 @@ Hal penting SSTP Server:
 - Port default 443 bertabrakan dengan Nginx/reverse proxy bila keduanya memakai 443 di host yang sama. Bila 443 sudah dipakai, ganti Port TCP di form (mis. 4443). Skrip SALIN hanya menulis properti `port` pada RouterOS yang mendukungnya (dibungkus `:do/on-error`); RouterOS lama yang belum mengenal properti itu mencetak peringatan dan tetap memakai 443, jadi ganti port server ke 443 atau upgrade RouterOS.
 - Buka `tcp/443` (atau port pilihan) di firewall cloud/security group selain UFW; helper hanya mengurus UFW.
 
-Setelah peer ditambahkan, tombol **Salin Script** menghasilkan skrip RouterOS (interface client, rute ke subnet VPN, dan baris RADIUS + secret yang sudah tersinkron ke FreeRADIUS). Buka `udp/51820`, `tcp/1194`, atau `tcp/443` sesuai tab yang dipakai, dan jangan lupa menambahkan rule `input accept` untuk interface tunnel di CHR/NAS.
+Setelah peer ditambahkan, tombol **Salin Script** menghasilkan skrip RouterOS (interface client, rute ke subnet VPN, dan baris RADIUS + secret yang sudah tersinkron ke FreeRADIUS). Buka `udp/51820` atau `tcp/443` sesuai tab yang dipakai, dan jangan lupa menambahkan rule `input accept` untuk interface tunnel di CHR/NAS.
 
 #### Catatan Pengguna Proxmox LXC
 

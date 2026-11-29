@@ -608,20 +608,6 @@ apt_get install -y wireguard-tools openvpn sstp-client xl2tpd ppp \
   || warn "Sebagian paket VPN gagal dipasang. Menu Koneksi VPN tetap tampil; pasang manual: apt install wireguard-tools openvpn sstp-client xl2tpd ppp"
 # VPN Server SSTP (mode server mandiri) memakai daemon sstpd dari venv Python root-owned.
 # Paket python3-venv + instalasi pip-nya ditangani deploy/install-vpn-helper.sh di bagian 5b.
-# Unit bawaan Ubuntu membatasi openvpn-server@ ke 10 proses. auth-user-pass-verify
-# lalu gagal fork (errno 11). Drop-in ini melepas batas itu sebelum service dihidupkan.
-run_root install -d -m 0755 /etc/systemd/system/openvpn-server@raniah-server.service.d
-run_root tee /etc/systemd/system/openvpn-server@raniah-server.service.d/override.conf >/dev/null <<'EOF'
-[Unit]
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStartPre=/bin/mkdir -p /run/openvpn-server
-LimitNPROC=infinity
-TasksMax=infinity
-EOF
-run_root systemctl daemon-reload || true
 # strongSwan (swanctl) hanya dipakai L2TP/IPsec saat IPsec Pre-Shared Key diisi. Terpisah dari
 # xl2tpd supaya L2TP murni tetap berjalan walau paket ini tidak tersedia.
 info "=== Paket IPsec opsional untuk L2TP/IPsec: strongswan-swanctl, charon-systemd ==="
@@ -1094,7 +1080,7 @@ else
   SUDO_CMDS+=("/usr/bin/wg show wg-billing dump" "/usr/local/sbin/raniah-vpn-helper apply")
   # Restart/connect/disconnect tidak memakai systemctl restart mentah. Helper root yang
   # menghentikan unit, membunuh proses yatim, menunggu interface hilang, lalu start.
-  for VPN_PROTO in wireguard openvpn sstp l2tp server ovpn-server sstp-server; do
+  for VPN_PROTO in wireguard openvpn sstp l2tp server sstp-server; do
     for VPN_ACTION in stop start restart disable; do
       SUDO_CMDS+=("/usr/local/sbin/raniah-vpn-helper cycle ${VPN_PROTO} ${VPN_ACTION}")
     done
@@ -1109,14 +1095,6 @@ else
     "/usr/bin/wg show wg-server dump"
     "/usr/bin/journalctl -u wg-quick@wg-server -n 20 --no-pager"
     "/usr/local/sbin/raniah-vpn-helper apply-server"
-    "/usr/bin/systemctl enable --now openvpn-server@raniah-server"
-    "/usr/bin/systemctl restart openvpn-server@raniah-server"
-    "/usr/bin/systemctl disable --now openvpn-server@raniah-server"
-    "/usr/bin/systemctl reset-failed openvpn-server@raniah-server"
-    "/usr/bin/journalctl -u openvpn-server@raniah-server -n 20 --no-pager"
-    "/usr/bin/cat /etc/openvpn/server/raniah-pki/ca.crt"
-    "/usr/bin/cat /run/openvpn-server/status-raniah.log"
-    "/usr/local/sbin/raniah-vpn-helper apply-ovpn-server"
     "/usr/local/sbin/raniah-vpn-helper apply-sstp-server"
     "/usr/local/sbin/raniah-vpn-helper start-sstp-server"
     "/usr/local/sbin/raniah-vpn-helper stop-sstp-server"

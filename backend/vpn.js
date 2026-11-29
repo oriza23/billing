@@ -231,27 +231,6 @@ function parseWgServerDump(output) {
 }
 
 // status-version 2: CLIENT_LIST,CN,real,virt,virt6,rx,tx,since,since_t,username,...
-function parseOvpnStatus(output) {
-  const peers = [];
-  for (const line of String(output || '').split('\n')) {
-    if (!line.startsWith('CLIENT_LIST,')) {
-      continue;
-    }
-    const cols = line.split(',');
-    const username = (cols[9] || cols[1] || '').trim();
-    if (!username || username === 'UNDEF') {
-      continue;
-    }
-    peers.push({
-      username,
-      virtual_ip: cols[3] || '',
-      rx_bytes: Number(cols[5]) || 0,
-      tx_bytes: Number(cols[6]) || 0,
-    });
-  }
-  return peers;
-}
-
 function parsePppPeers(output) {
   const peers = [];
   const blocks = String(output || '').split(/\n(?=\d+:)/);
@@ -682,7 +661,7 @@ function createVpnService(overrides = {}) {
     } catch {
       sstpServerUp = false;
     }
-    status.server_active = (await hubLife('server')) || (await hubLife('ovpn-server')) || sstpServerUp;
+    status.server_active = (await hubLife('server')) || sstpServerUp;
     if (!activeProtocol) {
       status.failed = vpnFailedProtocols(states);
       status.ping = emptyPing();
@@ -850,9 +829,8 @@ function createVpnService(overrides = {}) {
     }
     ensureTools(protocol, cfg);
     return exclusive(async () => {
-      // Client tidak boleh bersamaan dengan hub. Matikan ketiga VPN Server.
+      // Client tidak boleh bersamaan dengan hub. Matikan kedua VPN Server.
       await cleanCycle('server', 'disable');
-      await cleanCycle('ovpn-server', 'disable');
       await cleanCycle('sstp-server', 'disable');
       await ensureDevices(protocol);
       await applyConfig(protocol, cfg);
@@ -1034,7 +1012,7 @@ function createVpnService(overrides = {}) {
   }
 
   async function readRootFile(file) {
-    const allowed = new Set([vpnConfig.PATHS.ovpnServerStatus, vpnConfig.PATHS.ovpnServerCa]);
+    const allowed = new Set([vpnConfig.PATHS.sstpServerCert, vpnConfig.PATHS.sstpServerUnit]);
     if (!allowed.has(file)) {
       throw httpError(400, 'Berkas tidak diizinkan.');
     }
@@ -1047,85 +1025,6 @@ function createVpnService(overrides = {}) {
     }
     const result = await run('sudo', ['-n', '/usr/bin/cat', file], { timeout: 8000 });
     return result.ok ? result.stdout : '';
-  }
-
-  async function applyOvpnServer(server, peers) {
-    if (isRoot) {
-      try {
-        vpnConfig.applyOvpnServerToDisk(server, peers);
-      } catch (error) {
-        if (error.status) {
-          throw error;
-        }
-        throw httpError(500, `Gagal menulis konfigurasi OpenVPN Server: ${String(error.message).slice(0, 240)}`);
-      }
-      return;
-    }
-    await runHelper(['apply-ovpn-server'], {
-      input: JSON.stringify({ server, peers }),
-      timeout: 120000,
-    }, 'Gagal menulis konfigurasi OpenVPN Server:');
-  }
-
-  async function getOvpnServerStatus() {
-    const life = await unitState('ovpn-server');
-    const active = ['active', 'activating', 'reloading'].includes(life);
-    const status = {
-      state: life === 'failed' ? 'failed' : (active ? 'starting' : 'inactive'),
-      unit: life,
-      interface: INTERFACES['ovpn-server'],
-      ip: null,
-      rx_bytes: 0,
-      tx_bytes: 0,
-      peers: [],
-    };
-    if (!active) {
-      return status;
-    }
-    const addr = await interfaceInfo('ovpn-server');
-    status.ip = addr?.ip || null;
-    if (status.ip) {
-      status.state = 'active';
-    }
-    const text = await readRootFile(vpnConfig.PATHS.ovpnServerStatus);
-    status.peers = parseOvpnStatus(text);
-    for (const peer of status.peers) {
-      status.rx_bytes += peer.rx_bytes;
-      status.tx_bytes += peer.tx_bytes;
-    }
-    return status;
-  }
-
-  async function syncOvpnServer(server, peers) {
-    return exclusive(async () => {
-      await applyOvpnServer(server, peers);
-      const life = await unitState('ovpn-server');
-      if (['active', 'activating', 'reloading'].includes(life)) {
-        await cleanCycle('ovpn-server', 'restart');
-      }
-      return getOvpnServerStatus();
-    });
-  }
-
-  async function controlOvpnServer(action, server, peers) {
-    if (!['enable', 'disable', 'restart'].includes(action)) {
-      throw httpError(400, 'Aksi server harus enable, disable, atau restart.');
-    }
-    return exclusive(async () => {
-      if (action !== 'disable') {
-        if (!server?.public_endpoint) {
-          throw httpError(400, 'Isi Endpoint Publik sebelum mengaktifkan OpenVPN Server.');
-        }
-        const tools = toolsInfo();
-        if (!tools.openvpn.installed) {
-          throw httpError(503, `Paket OpenVPN belum terpasang. Jalankan: ${tools.openvpn.hint}`);
-        }
-        await applyOvpnServer(server, peers);
-      }
-      const cycleAction = action === 'enable' ? 'start' : action;
-      await cleanCycle('ovpn-server', cycleAction);
-      return getOvpnServerStatus();
-    });
   }
 
   function sstpServerInstalled() {
@@ -1238,17 +1137,8 @@ function createVpnService(overrides = {}) {
     await runHelper(['stop-sstp-server'], { timeout: 60000 }, 'Gagal mematikan SSTP Server.');
   }
 
-  async function readOvpnCa() {
-    const pem = await readRootFile(vpnConfig.PATHS.ovpnServerCa);
-    if (!pem.includes('BEGIN CERTIFICATE')) {
-      throw httpError(404, 'CA belum dibuat. Simpan pengaturan OpenVPN Server dulu.');
-    }
-    return pem;
-  }
-
   return {
     getStatus, connect, disconnect, restart, applyConfig, applyServer, syncServer, controlServer, getServerStatus,
-    applyOvpnServer, syncOvpnServer, controlOvpnServer, getOvpnServerStatus, readOvpnCa,
     applySstpServer, syncSstpServer, controlSstpServer, getSstpServerStatus,
     toolsInfo, measurePing, isRoot,
   };
@@ -1618,99 +1508,6 @@ function ovpnPeerRow(row) {
   };
 }
 
-async function ensureOvpnServerTables(pool) {
-  await pool.query(
-    `CREATE TABLE IF NOT EXISTS vpn_ovpn_server (
-      id INT PRIMARY KEY,
-      public_endpoint VARCHAR(255) NOT NULL DEFAULT '',
-      listen_port INT NOT NULL DEFAULT 1194,
-      network VARCHAR(32) NOT NULL DEFAULT '10.221.0.0/24',
-      updated_by VARCHAR(50) DEFAULT NULL,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )`,
-  );
-  await pool.query(
-    `CREATE TABLE IF NOT EXISTS vpn_ovpn_peers (
-      id INT AUTO_INCREMENT PRIMARY KEY,
-      name VARCHAR(64) NOT NULL,
-      username VARCHAR(32) NOT NULL UNIQUE,
-      password TEXT NOT NULL,
-      address VARCHAR(32) NOT NULL UNIQUE,
-      enabled SMALLINT NOT NULL DEFAULT 1,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )`,
-  );
-  await pool.query('ALTER TABLE vpn_ovpn_peers ADD COLUMN IF NOT EXISTS radius_secret VARCHAR(64) NULL');
-}
-
-async function loadOvpnServer(pool) {
-  await ensureOvpnServerTables(pool);
-  const [servers] = await pool.query('SELECT id, public_endpoint, listen_port, network FROM vpn_ovpn_server WHERE id = 1');
-  let server = servers[0];
-  if (!server) {
-    await pool.execute(
-      'INSERT INTO vpn_ovpn_server (id, public_endpoint, listen_port, network) VALUES (1, ?, ?, ?)',
-      ['', vpnConfig.OVPN_SERVER_DEFAULT_PORT, vpnConfig.OVPN_SERVER_DEFAULT_NETWORK],
-    );
-    server = {
-      public_endpoint: '',
-      listen_port: vpnConfig.OVPN_SERVER_DEFAULT_PORT,
-      network: vpnConfig.OVPN_SERVER_DEFAULT_NETWORK,
-    };
-  }
-  const [peerRows] = await pool.query(
-    'SELECT id, name, username, password, address, radius_secret, enabled FROM vpn_ovpn_peers ORDER BY id',
-  );
-  const peers = (peerRows || []).map(ovpnPeerRow);
-  const filled = await fillRadiusSecrets(pool, 'vpn_ovpn_peers', peers);
-  if (filled) {
-    for (const peer of peers) {
-      await radiusNas.syncVpnPeer(pool, { kind: 'ovpn', peer });
-    }
-  }
-  return {
-    server: {
-      public_endpoint: server.public_endpoint || '',
-      listen_port: Number(server.listen_port) || vpnConfig.OVPN_SERVER_DEFAULT_PORT,
-      network: server.network || vpnConfig.OVPN_SERVER_DEFAULT_NETWORK,
-    },
-    peers,
-  };
-}
-
-function presentOvpnServer(bundle, live) {
-  const byUser = new Map((live?.peers || []).map((peer) => [peer.username, peer]));
-  const peers = bundle.peers.map((peer) => {
-    const livePeer = byUser.get(peer.username);
-    const online = Boolean(peer.enabled && livePeer);
-    return {
-      id: peer.id,
-      name: peer.name,
-      username: peer.username,
-      address: peer.address,
-      enabled: peer.enabled,
-      password_set: Boolean(peer.password),
-      radius_secret: peer.radius_secret || '',
-      online,
-      virtual_ip: online ? livePeer.virtual_ip : null,
-      rx_bytes: online ? livePeer.rx_bytes : 0,
-      tx_bytes: online ? livePeer.tx_bytes : 0,
-    };
-  });
-  return {
-    server: {
-      public_endpoint: bundle.server.public_endpoint,
-      listen_port: bundle.server.listen_port,
-      network: bundle.server.network,
-      server_ip: vpnConfig.validateOvpnServer(bundle.server).server_ip,
-    },
-    peers,
-    online: peers.filter((peer) => peer.online).length,
-    total: peers.length,
-  };
-}
-
 function assertOvpnPeersFit(server, peers) {
   const net = vpnConfig.parseCidr(server.network, { minPrefix: 16 });
   for (const peer of peers) {
@@ -1722,86 +1519,6 @@ function assertOvpnPeersFit(server, peers) {
       throw error;
     }
   }
-}
-
-async function saveOvpnServerSettings(pool, input, username) {
-  const current = await loadOvpnServer(pool);
-  const wg = await loadServer(pool);
-  const server = vpnConfig.validateOvpnServer(
-    { ...current.server, ...input },
-    { avoidCidr: wg.server.address },
-  );
-  assertOvpnPeersFit(server, current.peers);
-  await pool.execute(
-    'UPDATE vpn_ovpn_server SET public_endpoint = ?, listen_port = ?, network = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1',
-    [server.public_endpoint, server.listen_port, server.network, username || null],
-  );
-  return loadOvpnServer(pool);
-}
-
-async function addOvpnPeer(pool, input) {
-  const current = await loadOvpnServer(pool);
-  const peer = vpnConfig.validateOvpnPeer(input, null);
-  if (current.peers.some((item) => item.username === peer.username)) {
-    const error = new Error('Username ini sudah terdaftar.');
-    error.status = 400;
-    error.field = 'username';
-    throw error;
-  }
-  const address = vpnConfig.allocateOvpnAddress(current.server.network, current.peers.map((item) => item.address));
-  const radiusSecret = vpnConfig.generateRadiusSecret();
-  const [header] = await pool.execute(
-    'INSERT INTO vpn_ovpn_peers (name, username, password, address, radius_secret, enabled) VALUES (?, ?, ?, ?, ?, ?)',
-    [peer.name, peer.username, peer.password, address, radiusSecret, peer.enabled ? 1 : 0],
-  );
-  const bundle = await loadOvpnServer(pool);
-  const created = bundle.peers.find((item) => item.id === Number(header.insertId));
-  if (created) {
-    await radiusNas.syncVpnPeer(pool, { kind: 'ovpn', peer: created });
-  }
-  return { id: Number(header.insertId), bundle };
-}
-
-async function updateOvpnPeer(pool, id, input) {
-  const current = await loadOvpnServer(pool);
-  const existing = current.peers.find((item) => item.id === id);
-  if (!existing) {
-    const error = new Error('Peer tidak ditemukan.');
-    error.status = 404;
-    throw error;
-  }
-  const peer = vpnConfig.validateOvpnPeer({ ...existing, ...input, password: input.password }, existing);
-  if (current.peers.some((item) => item.id !== id && item.username === peer.username)) {
-    const error = new Error('Username ini sudah terdaftar.');
-    error.status = 400;
-    error.field = 'username';
-    throw error;
-  }
-  const radiusSecret = /^[A-Za-z0-9]{20,32}$/.test(existing.radius_secret || '')
-    ? existing.radius_secret
-    : vpnConfig.generateRadiusSecret();
-  await pool.execute(
-    'UPDATE vpn_ovpn_peers SET name = ?, username = ?, password = ?, radius_secret = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-    [peer.name, peer.username, peer.password, radiusSecret, peer.enabled ? 1 : 0, id],
-  );
-  const bundle = await loadOvpnServer(pool);
-  const saved = bundle.peers.find((item) => item.id === id);
-  if (saved) {
-    await radiusNas.syncVpnPeer(pool, { kind: 'ovpn', peer: saved });
-  }
-  return bundle;
-}
-
-async function deleteOvpnPeer(pool, id) {
-  const current = await loadOvpnServer(pool);
-  if (!current.peers.some((item) => item.id === id)) {
-    const error = new Error('Peer tidak ditemukan.');
-    error.status = 404;
-    throw error;
-  }
-  await pool.execute('DELETE FROM vpn_ovpn_peers WHERE id = ?', [id]);
-  await radiusNas.forgetVpnPeer(pool, { kind: 'ovpn', peerId: id });
-  return loadOvpnServer(pool);
 }
 
 async function ensureChrNasTable(pool) {
@@ -2077,10 +1794,9 @@ function assertSstpPeersFit(server, peers) {
 async function saveSstpServerSettings(pool, input, username) {
   const current = await loadSstpServer(pool);
   const wg = await loadServer(pool);
-  const ovpn = await loadOvpnServer(pool);
   const server = vpnConfig.validateSstpServer(
     { ...current.server, ...input },
-    { avoidCidrs: [wg.server.address, ovpn.server.network, '10.210.0.0/24'] },
+    { avoidCidrs: [wg.server.address, '10.221.0.0/24', '10.210.0.0/24'] },
   );
   assertSstpPeersFit(server, current.peers);
   await pool.execute(
@@ -2165,16 +1881,6 @@ function sstpServerScript(bundle, id) {
   return vpnConfig.sstpServerScriptBundle(bundle.server, peer);
 }
 
-function ovpnServerScript(bundle, id) {
-  const peer = bundle.peers.find((item) => item.id === id);
-  if (!peer) {
-    const error = new Error('Peer tidak ditemukan.');
-    error.status = 404;
-    throw error;
-  }
-  return vpnConfig.openvpnScriptBundle(bundle.server, peer);
-}
-
 const service = createVpnService();
 
 module.exports = {
@@ -2186,7 +1892,6 @@ module.exports = {
   parseIpAddr,
   parseWgDump,
   parseWgServerDump,
-  parseOvpnStatus,
   parsePppPeers,
   hijacksDefaultRoute,
   hostOf,
@@ -2210,14 +1915,6 @@ module.exports = {
   updateServerPeer,
   deleteServerPeer,
   serverScript,
-  ensureOvpnServerTables,
-  loadOvpnServer,
-  presentOvpnServer,
-  saveOvpnServerSettings,
-  addOvpnPeer,
-  updateOvpnPeer,
-  deleteOvpnPeer,
-  ovpnServerScript,
   ensureSstpServerTables,
   loadSstpServer,
   presentSstpServer,

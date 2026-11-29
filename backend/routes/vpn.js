@@ -334,114 +334,6 @@ router.delete('/server/peers/:id', async (req, res) => {
   }
 });
 
-async function ovpnPayload(live) {
-  const bundle = await vpn.loadOvpnServer(pool);
-  const view = vpn.presentOvpnServer(bundle, live || { peers: [] });
-  return { bundle, view };
-}
-
-router.get('/server/ovpn', async (req, res) => {
-  try {
-    const live = await vpn.service.getOvpnServerStatus();
-    const { view } = await ovpnPayload(live);
-    res.json({ success: true, ...view, status: live });
-  } catch (error) {
-    console.error('[vpn] ovpn server:', error);
-    res.status(500).json({ success: false, message: 'Gagal membaca OpenVPN Server.' });
-  }
-});
-
-router.post('/server/ovpn/save', async (req, res) => {
-  try {
-    const bundle = await vpn.saveOvpnServerSettings(pool, req.body || {}, req.user?.username);
-    const status = await vpn.service.syncOvpnServer(bundle.server, bundle.peers);
-    const view = vpn.presentOvpnServer(bundle, status);
-    res.json({
-      success: true,
-      message: status.state === 'active' ? 'Pengaturan OpenVPN disimpan dan diterapkan ulang.' : 'Pengaturan OpenVPN disimpan.',
-      ...view,
-      status,
-    });
-  } catch (error) {
-    sendError(res, error, 'Gagal menyimpan OpenVPN Server.');
-  }
-});
-
-router.post('/server/ovpn/action', async (req, res) => {
-  const action = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
-  if (!['enable', 'disable', 'restart'].includes(action)) {
-    return res.status(400).json({ success: false, message: 'Aksi harus enable, disable, atau restart.' });
-  }
-  try {
-    const bundle = await vpn.loadOvpnServer(pool);
-    const status = await vpn.service.controlOvpnServer(action, bundle.server, bundle.peers);
-    const view = vpn.presentOvpnServer(await vpn.loadOvpnServer(pool), status);
-    const message = action === 'disable'
-      ? 'OpenVPN Server dimatikan. Port TCP dan subnet-nya ditutup di UFW.'
-      : action === 'restart'
-        ? 'OpenVPN Server di-restart. VPN Client ikut dimatikan bila masih jalan.'
-        : 'OpenVPN Server aktif. VPN Client dimatikan. WireGuard Server tetap boleh hidup.';
-    return res.json({ success: true, message, ...view, status });
-  } catch (error) {
-    return sendError(res, error, 'Gagal mengubah OpenVPN Server.');
-  }
-});
-
-router.post('/server/ovpn/peers', async (req, res) => {
-  try {
-    const { bundle } = await vpn.addOvpnPeer(pool, req.body || {});
-    const status = await vpn.service.syncOvpnServer(bundle.server, bundle.peers);
-    const view = vpn.presentOvpnServer(bundle, status);
-    res.json({ success: true, message: 'Peer ROS v6 ditambahkan. IP VPN diberikan otomatis.', ...view, status });
-  } catch (error) {
-    sendError(res, error, 'Gagal menambah peer OpenVPN.');
-  }
-});
-
-router.patch('/server/ovpn/peers/:id', async (req, res) => {
-  const id = peerId(req.params.id);
-  if (!id) {
-    return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
-  }
-  try {
-    const bundle = await vpn.updateOvpnPeer(pool, id, req.body || {});
-    const status = await vpn.service.syncOvpnServer(bundle.server, bundle.peers);
-    const view = vpn.presentOvpnServer(bundle, status);
-    return res.json({ success: true, message: 'Peer OpenVPN diperbarui.', ...view, status });
-  } catch (error) {
-    return sendError(res, error, 'Gagal memperbarui peer OpenVPN.');
-  }
-});
-
-router.delete('/server/ovpn/peers/:id', async (req, res) => {
-  const id = peerId(req.params.id);
-  if (!id) {
-    return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
-  }
-  try {
-    const bundle = await vpn.deleteOvpnPeer(pool, id);
-    const status = await vpn.service.syncOvpnServer(bundle.server, bundle.peers);
-    const view = vpn.presentOvpnServer(bundle, status);
-    return res.json({ success: true, message: 'Peer OpenVPN dihapus.', ...view, status });
-  } catch (error) {
-    return sendError(res, error, 'Gagal menghapus peer OpenVPN.');
-  }
-});
-
-router.get('/server/ovpn/peers/:id/script', async (req, res) => {
-  const id = peerId(req.params.id);
-  if (!id) {
-    return res.status(400).json({ success: false, message: 'ID peer tidak valid.' });
-  }
-  try {
-    const bundle = await vpn.loadOvpnServer(pool);
-    const result = vpn.ovpnServerScript(bundle, id);
-    return res.json({ success: true, ...result });
-  } catch (error) {
-    return sendError(res, error, 'Gagal membuat script MikroTik.');
-  }
-});
-
 async function sstpPayload(live) {
   const bundle = await vpn.loadSstpServer(pool);
   const view = vpn.presentSstpServer(bundle, live || { peers: [] });
@@ -496,7 +388,7 @@ router.post('/server/sstp/action', async (req, res) => {
       ? 'SSTP Server dimatikan. Port TCP dan subnet-nya ditutup di UFW.'
       : action === 'restart'
         ? 'SSTP Server di-restart. VPN Client ikut dimatikan bila masih jalan.'
-        : 'SSTP Server aktif. VPN Client dimatikan. WireGuard Server dan OpenVPN Server tetap boleh hidup.';
+        : 'SSTP Server aktif. VPN Client dimatikan. WireGuard Server tetap boleh hidup.';
     return res.json({ success: true, message, ...view, status });
   } catch (error) {
     const status = Number(error.status) || 500;
@@ -561,16 +453,6 @@ router.get('/server/sstp/peers/:id/script', async (req, res) => {
     return res.json({ success: true, ...result });
   } catch (error) {
     return sendError(res, error, 'Gagal membuat script MikroTik.');
-  }
-});
-
-router.get('/server/ovpn/ca', async (req, res) => {
-  try {
-    const pem = await vpn.service.readOvpnCa();
-    res.set('Cache-Control', 'no-store');
-    return res.json({ success: true, filename: 'raniah-ovpn-ca.crt', pem });
-  } catch (error) {
-    return sendError(res, error, 'Gagal membaca CA OpenVPN.');
   }
 });
 

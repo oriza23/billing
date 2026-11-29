@@ -14,7 +14,7 @@ const cfg = require('../backend/vpn_config');
 const {
   createVpnService, parseIpAddr, parseWgDump, hijacksDefaultRoute, publicProfiles,
   hostOf, isSafePingTarget, tunnelGateway, publicPingTarget, tunnelPingTarget, parsePingMs,
-  vpnFailedProtocols, parseOvpnStatus, presentOvpnServer, parsePppPeers, presentSstpServer,
+  vpnFailedProtocols, parsePppPeers, presentSstpServer,
   probeHelperFile, helperCallError,
 } = require('../backend/vpn');
 
@@ -61,19 +61,6 @@ test('script bundle: WireGuard hanya v7, SSTP/OpenVPN/CHR punya v6 dan v7 dengan
   assert.equal(sstp.ros_v7_supported, true);
   assert.match(sstp.script, /\/interface sstp-client add/);
   assert.match(sstp.script, /\/radius incoming set accept=yes port=3799/);
-
-  const ovpnServer = { public_endpoint: 'vpn.contoh.net', listen_port: 1194, network: '10.221.0.0/24' };
-  const ovpnPeer = { name: 'NAS Kantor', username: 'nas-kantor', password: 'Rahasia123', address: '10.221.0.2', radius_secret: 'Abcd1234SecretValue1234' };
-  const ovpn = cfg.openvpnScriptBundle(ovpnServer, ovpnPeer);
-  assert.notEqual(ovpn.script_v6, ovpn.script_v7);
-  assert.equal(ovpn.script, ovpn.script_v7);
-  // protocol=tcp ada di kedua versi, tetapi dibungkus :do/on-error agar v6 yang tidak mengenalnya
-  // hanya melewatinya (bukan menggagalkan seluruh baris set).
-  assert.match(ovpn.script_v6, /:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] protocol=tcp\} on-error=\{\}/);
-  assert.match(ovpn.script_v6, /cipher=aes256\} on-error=\{/);
-  assert.match(ovpn.script_v6, /cipher=aes256\} on-error=\{:do \{/);
-  assert.match(ovpn.script_v7, /protocol=tcp/);
-  assert.match(ovpn.script_v7, /cipher=aes256-cbc\} on-error=\{:do \{/);
 
   const chr = cfg.chrScriptBundle({ name: 'CHR A', radiusAddress: '10.210.0.2', secret: 'Abcd1234SecretValue1234', nasIp: '10.210.0.5' });
   assert.equal(chr.script_v6, chr.script_v7);
@@ -1764,61 +1751,7 @@ test('cycle server: matikan client dulu, enable wg-server, buka UFW; start dibat
   assert.equal(blocked.some((call) => call.startsWith('ufw allow')), false);
 });
 
-test('openvpn server: conf ROS v6, IP statis, script, dan rahasia tidak masuk daftar peer', () => {
-  const server = cfg.validateOvpnServer({
-    public_endpoint: 'vpn.contoh.net',
-    listen_port: 1194,
-    network: '10.221.0.0/24',
-  }, { avoidCidr: '10.220.0.1/24' });
-  const conf = cfg.renderOvpnServer(server);
-  assert.match(conf, /^proto tcp-server$/m);
-  assert.match(conf, /^port 1194$/m);
-  assert.match(conf, /^dev tun-ovpn-srv$/m);
-  assert.match(conf, /^topology subnet$/m);
-  assert.match(conf, /^server 10\.221\.0\.0 255\.255\.255\.0$/m);
-  assert.match(conf, /^cipher AES-256-CBC$/m);
-  assert.match(conf, /^data-ciphers AES-256-CBC$/m);
-  assert.match(conf, /^auth SHA1$/m);
-  assert.match(conf, /^tls-version-min 1\.0$/m);
-  assert.match(conf, /^tls-cipher DEFAULT:@SECLEVEL=0$/m);
-  assert.match(conf, /^verify-client-cert none$/m);
-  assert.match(conf, /^username-as-common-name$/m);
-  assert.match(conf, /^status-version 2$/m);
-  assert.match(conf, /status \/run\/openvpn-server\/status-raniah\.log 5/);
-
-  const first = cfg.allocateOvpnAddress(server.network, []);
-  const second = cfg.allocateOvpnAddress(server.network, [first]);
-  assert.equal(first, '10.221.0.2');
-  assert.equal(second, '10.221.0.3');
-  const peer = cfg.validateOvpnPeer({ name: 'NAS Kantor', username: 'nas-kantor', password: 'Rahasia123' });
-  const peerRow = { ...peer, address: first, radius_secret: 'Abcd1234SecretValue1234' };
-  const scriptV6 = cfg.renderOvpnMikrotikScript(server, peerRow, 'v6');
-  const scriptV7 = cfg.renderOvpnMikrotikScript(server, peerRow, 'v7');
-  // Script idempoten: `add` hanya bila interface belum ada (disabled=yes), lalu diset, lalu di-enable.
-  assert.match(scriptV6, /^:if \(\[:len \[\/interface ovpn-client find name=ovpn-raniah\]\] = 0\) do=\{\/interface ovpn-client add name=ovpn-raniah connect-to=vpn\.contoh\.net disabled=yes\}$/m);
-  // Parameter dasar ada di baris set pertama, tanpa parameter yang berbeda antar versi.
-  for (const text of [scriptV6, scriptV7]) {
-    assert.match(text, /^\/interface ovpn-client set \[find name=ovpn-raniah\] connect-to=vpn\.contoh\.net port=1194 user=nas-kantor password=Rahasia123 add-default-route=no comment="Auto by Billing"$/m);
-    assert.equal(/set \[find name=ovpn-raniah\] connect-to=[^\n]*(protocol|cipher)=/.test(text), false);
-    assert.match(text, /^\/interface ovpn-client enable \[find name=ovpn-raniah\]$/m);
-    // Parameter yang namanya bisa tidak dikenal versi lain dibungkus :do/on-error.
-    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] protocol=tcp\} on-error=\{\}$/m);
-    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] mode=ip\} on-error=\{\}$/m);
-    assert.match(text, /^:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] verify-server-certificate=no\} on-error=\{\}$/m);
-    // Menempel ulang tidak boleh memanggil `add` dua kali (penyebab "already have").
-    assert.equal(text.match(/ovpn-client add/g).length, 1);
-  }
-  // Cipher versi yang dipilih didahulukan, versi lain jadi cadangan.
-  assert.match(scriptV7, /cipher=aes256-cbc\} on-error=\{:\/\/?interface|^\S*.*cipher=aes256-cbc\} on-error=\{/m);
-  assert.match(scriptV7, /cipher=aes256-cbc\} on-error=\{:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] cipher=aes256\} on-error=\{\}\}/);
-  assert.match(scriptV6, /cipher=aes256\} on-error=\{:do \{\/interface ovpn-client set \[find name=ovpn-raniah\] cipher=aes256-cbc\} on-error=\{\}\}/);
-  const script = scriptV7;
-  assert.match(script, /\/ip route add dst-address=10\.221\.0\.0\/24 gateway=ovpn-raniah/);
-  assert.match(script, /comment="Auto by Billing"/);
-  assert.match(script, /\/radius add service=ppp,hotspot address=10\.221\.0\.1 secret="Abcd1234SecretValue1234" timeout=3000ms src-address=10\.221\.0\.2 comment="Auto by Billing"/);
-  assert.match(script, /\/radius incoming set accept=yes port=3799/);
-  assert.match(script, /\/ppp aaa set use-radius=yes accounting=yes interim-update=5m/);
-  assert.equal(script.includes('# /radius'), false);
+test('chr nas: baris RADIUS/secret, tanpa src-address bila IP kosong, validasi nama & IP', () => {
   const generated = cfg.generateRadiusSecret();
   assert.match(generated, /^[A-Za-z0-9]{24}$/);
 
@@ -1839,70 +1772,6 @@ test('openvpn server: conf ROS v6, IP statis, script, dan rahasia tidak masuk da
   assert.equal(noIp.includes('src-address='), false);
   rejects(() => cfg.validateChrNas({ nama_router: 'nas;id', ip_vpn_nas: '10.210.0.3' }), /Nama router/);
   rejects(() => cfg.validateChrNas({ nama_router: 'RB KONTE', ip_vpn_nas: '10.210.0.3/32' }), /IP VPN NAS/);
-  rejects(() => cfg.validateOvpnServer({ network: '10.220.0.0/24' }, { avoidCidr: '10.220.0.1/24' }), /bentrok/);
-  rejects(() => cfg.validateOvpnPeer({ name: 'nas', username: '../etc', password: 'Rahasia123' }), /Username/);
-
-  const view = presentOvpnServer({
-    server,
-    peers: [{ id: 1, name: peer.name, username: peer.username, password: 'Rahasia123', address: first, enabled: true }],
-  }, { peers: [] });
-  assert.equal(JSON.stringify(view).includes('Rahasia123'), false);
-  assert.equal(view.peers[0].password_set, true);
-  assert.equal(view.server.server_ip, '10.221.0.1');
-
-  const live = parseOvpnStatus('CLIENT_LIST,nas-kantor,1.2.3.4:9,10.221.0.2,,100,200,now,1,nas-kantor,1,0,AES-256-CBC\n');
-  assert.equal(live[0].username, 'nas-kantor');
-  assert.equal(live[0].rx_bytes, 100);
-  assert.equal(live[0].tx_bytes, 200);
-});
-
-test('openvpn server: berkas kredensial 600, ccd ifconfig-push, peer nonaktif tidak bisa login', () => {
-  const { spawnSync } = require('child_process');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ovpn-srv-'));
-  try {
-    const server = cfg.validateOvpnServer({ public_endpoint: '203.0.113.10', network: '10.221.0.0/24' });
-    const peers = [
-      { ...cfg.validateOvpnPeer({ name: 'A', username: 'nas-a', password: 'Password11' }), address: '10.221.0.2', enabled: true },
-      { ...cfg.validateOvpnPeer({ name: 'B', username: 'nas-b', password: 'Password22' }), address: '10.221.0.3', enabled: false },
-    ];
-    cfg.applyOvpnServerToDisk(server, peers, { root, exec: () => {}, existsSync: () => true });
-    const modeOf = (target) => fs.statSync(path.join(root, target)).mode & 0o777;
-    assert.match(fs.readFileSync(path.join(root, cfg.PATHS.ovpnServerOverride), 'utf8'), /LimitNPROC=infinity\nTasksMax=infinity/);
-    assert.equal(modeOf(cfg.PATHS.ovpnServerAuth), 0o755);
-    assert.equal(modeOf(`${cfg.PATHS.ovpnServerUsers}/nas-a`), 0o600);
-    assert.equal(fs.existsSync(path.join(root, cfg.PATHS.ovpnServerUsers, 'nas-b')), false);
-    assert.match(fs.readFileSync(path.join(root, cfg.PATHS.ovpnServerCcd, 'nas-a'), 'utf8'), /^ifconfig-push 10\.221\.0\.2 255\.255\.255\.0/);
-    assert.equal(fs.existsSync(path.join(root, cfg.PATHS.ovpnServerCcd, 'nas-b')), false);
-    const script = path.join(root, cfg.PATHS.ovpnServerAuth);
-    assert.equal(spawnSync('sh', ['-n', script], { encoding: 'utf8' }).status, 0);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('cycle ovpn-server: matikan client, biarkan wg-server, buka UFW TCP', async () => {
-  const calls = [];
-  const conf = 'port 1194\nserver 10.221.0.0 255.255.255.0\n';
-  await cfg.cycleVpn('ovpn-server', 'start', {
-    sleep: async () => {},
-    readText: (file) => (String(file).endsWith('raniah-server.conf') ? conf : ''),
-    writeText: () => {},
-    exec: async (file, args) => {
-      calls.push([file, ...args].join(' '));
-      if (file === 'ip' && args[1] === 'show') return { ok: false, code: 1, stdout: '', stderr: 'gone' };
-      return { ok: true, code: 0, stdout: '', stderr: '' };
-    },
-  });
-  const enableAt = calls.indexOf('systemctl enable --now openvpn-server@raniah-server');
-  const reloadAt = calls.indexOf('systemctl daemon-reload');
-  assert.ok(reloadAt >= 0 && reloadAt < enableAt, calls.join('\n'));
-  assert.ok(enableAt > calls.indexOf('systemctl disable --now wg-quick@wg-billing'));
-  assert.ok(enableAt > calls.indexOf('systemctl disable --now openvpn-client@raniah-vpn'));
-  assert.ok(enableAt > calls.indexOf('systemctl disable --now raniah-sstp'));
-  assert.ok(enableAt > calls.indexOf('systemctl disable --now raniah-l2tp'));
-  assert.equal(calls.some((call) => call.includes('wg-quick@wg-server')), false);
-  assert.ok(calls.includes('ufw allow 1194/tcp comment OpenVPN VPN server'));
-  assert.ok(calls.includes('ufw allow from 10.221.0.0/24 comment Subnet OpenVPN server'));
 });
 
 test('sstp server: unit systemd, opsi pppd, chap-secrets, script ROS, dan subnet 10.222.0.0/24', () => {
@@ -2140,14 +2009,19 @@ test('hub lain tidak mematikan unit/daemon SSTP Server', async () => {
   };
   const deps = {
     sleep: async () => {},
-    readText: (file) => (String(file).endsWith('raniah-sstp-server.service') ? SSTP_UNIT : 'port 1194\nserver 10.221.0.0 255.255.255.0\n'),
+    readText: (file) => {
+      const name = String(file)
+      if (name.endsWith('raniah-sstp-server.service')) return SSTP_UNIT
+      if (name.endsWith('wg-server.conf')) return 'Address = 10.220.0.1/24\nListenPort = 51820\n'
+      return ''
+    },
     writeText: () => {},
     exec,
   };
-  await cfg.cycleVpn('ovpn-server', 'start', deps);
-  const afterOvpn = calls.length;
+  await cfg.cycleVpn('server', 'start', deps);
+  const afterHub = calls.length;
   await cfg.cycleVpn('l2tp', 'disable', deps);
   assert.equal(calls.some((call) => /sstpd|raniah-sstp-server/.test(call) && /systemctl|pkill/.test(call)), false,
-    calls.slice(afterOvpn).join('\n'));
+    calls.slice(afterHub).join('\n'));
 });
 

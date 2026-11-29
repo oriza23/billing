@@ -92,9 +92,9 @@ function VpnSstpServer() {
       restart: 'Restart SSTP Server?',
     }
     const texts = {
-      enable: 'VPN Client yang sedang tersambung akan diputus. WireGuard Server dan OpenVPN Server tetap boleh hidup.',
+      enable: 'VPN Client yang sedang tersambung akan diputus. WireGuard Server tetap boleh hidup.',
       disable: 'Port TCP dan subnet SSTP ditutup di firewall. Peer MikroTik akan terputus.',
-      restart: 'Tunnel SSTP diputus sebentar lalu dihidupkan lagi. WireGuard Server dan OpenVPN Server tidak dimatikan.',
+      restart: 'Tunnel SSTP diputus sebentar lalu dihidupkan lagi. WireGuard Server tidak dimatikan.',
     }
     const confirm = await Swal.fire({
       title: titles[action],

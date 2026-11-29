@@ -4,7 +4,6 @@ import Swal from 'sweetalert2'
 import api from './api/axios.js'
 import { fireError, fireSuccess } from './swals.js'
 import { showVpnScriptModal } from './vpnScript.js'
-import VpnOvpnServer from './VpnOvpnServer.jsx'
 import VpnSstpServer from './VpnSstpServer.jsx'
 import PeerStatusBadge from './PeerStatusBadge.jsx'
 
@@ -52,9 +51,9 @@ async function copyText(value, title) {
 function VpnServer() {
   const [kind, setKind] = useState(() => {
     const saved = sessionStorage.getItem('vpn-server-kind')
-    // 'l2tp' hanya tersisa di sesi lama: server L2TP sudah diganti SSTP Server.
-    const normalized = saved === 'l2tp' ? 'sstp' : saved
-    return normalized === 'ovpn' || normalized === 'sstp' ? normalized : 'wireguard'
+    // 'l2tp' dan 'ovpn' hanya tersisa di sesi lama: server L2TP & OpenVPN sudah dihapus.
+    if (saved === 'l2tp' || saved === 'ovpn') return 'sstp'
+    return saved === 'sstp' ? saved : 'wireguard'
   })
   const [data, setData] = useState(null)
   const [form, setForm] = useState({ public_endpoint: '', listen_port: '51820', address: '10.220.0.1/24' })
@@ -217,10 +216,9 @@ function VpnServer() {
     <>
       <div className="mt-6 inline-flex rounded-xl border border-gray-200 bg-slate-100 p-1 dark:border-slate-700 dark:bg-slate-800" role="tablist" aria-label="Jenis VPN Server">
         {kindTab('wireguard', 'WireGuard Server (ROS v7)')}
-        {kindTab('ovpn', 'OpenVPN Server (ROS v6)')}
         {kindTab('sstp', 'SSTP Server (ROS v6/v7)')}
       </div>
-      {kind === 'ovpn' ? <VpnOvpnServer /> : kind === 'sstp' ? <VpnSstpServer /> : (
+      {kind === 'sstp' ? <VpnSstpServer /> : (
       <>
       <div className={CARD} aria-live="polite">
         <div className="flex flex-wrap items-center justify-between gap-3">

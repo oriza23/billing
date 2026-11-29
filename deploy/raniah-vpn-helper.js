@@ -137,19 +137,6 @@ function main() {
       process.stdout.write(`${JSON.stringify({ ok: true, files: written })}\n`);
     });
   }
-  if (cmd === 'apply-ovpn-server') {
-    if (process.argv.length !== 3) {
-      die('Pemakaian: raniah-vpn-helper apply-ovpn-server  (JSON dari stdin)', 2);
-    }
-    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
-      die('Helper harus dijalankan sebagai root (lewat sudo).', 3);
-    }
-    return readStdin((payload) => {
-      const vpn = loadConfigModule();
-      const written = vpn.applyOvpnServerToDisk(payload.server, payload.peers);
-      process.stdout.write(`${JSON.stringify({ ok: true, files: written })}\n`);
-    });
-  }
   if (cmd === 'apply-server') {
     if (process.argv.length !== 3) {
       die('Pemakaian: raniah-vpn-helper apply-server  (JSON dari stdin)', 2);

@@ -21,7 +21,6 @@ const UNITS = {
   sstp: 'raniah-sstp',
   l2tp: 'raniah-l2tp',
   server: 'wg-quick@wg-server',
-  'ovpn-server': 'openvpn-server@raniah-server',
   'sstp-server': 'raniah-sstp-server',
 };
 // Unit pendamping yang ikut dimatikan saat protokolnya dilepas (daemon-nya hanya dipakai protokol itu).
@@ -34,7 +33,6 @@ const INTERFACES = {
   sstp: 'raniah-sstp',
   l2tp: 'raniah-l2tp',
   server: 'wg-server',
-  'ovpn-server': 'tun-ovpn-srv',
   // SSTP Server memakai pppd dengan interface dinamis (pppN). Status dihitung dari daftar ppp.
   'sstp-server': 'ppp0',
 };
@@ -60,18 +58,6 @@ const PATHS = {
   wgServer: '/etc/wireguard/wg-server.conf',
   wgServerOverride: '/etc/systemd/system/wg-quick@wg-server.service.d/override.conf',
   wgServerUfw: '/etc/wireguard/wg-server.ufw',
-  ovpnServer: '/etc/openvpn/server/raniah-server.conf',
-  ovpnServerPki: '/etc/openvpn/server/raniah-pki',
-  ovpnServerCa: '/etc/openvpn/server/raniah-pki/ca.crt',
-  ovpnServerCert: '/etc/openvpn/server/raniah-pki/server.crt',
-  ovpnServerKey: '/etc/openvpn/server/raniah-pki/server.key',
-  ovpnServerDh: '/etc/openvpn/server/raniah-pki/dh.pem',
-  ovpnServerAuth: '/etc/openvpn/server/raniah-auth.sh',
-  ovpnServerUsers: '/etc/openvpn/server/raniah-users',
-  ovpnServerCcd: '/etc/openvpn/server/ccd',
-  ovpnServerStatus: '/run/openvpn-server/status-raniah.log',
-  ovpnServerOverride: '/etc/systemd/system/openvpn-server@raniah-server.service.d/override.conf',
-  ovpnServerUfw: '/etc/openvpn/server/raniah-server.ufw',
   // SSTP Server: sstpd (venv Python) + pppd. Sertifikat self-signed dibuat otomatis saat simpan.
   sstpServerDir: '/etc/raniah-sstp',
   sstpServerCert: '/etc/raniah-sstp/server.crt',
@@ -85,10 +71,8 @@ const PATHS = {
 const SERVER_DEFAULT_PORT = 51820;
 const SERVER_DEFAULT_ADDRESS = '10.220.0.1/24';
 const SERVER_MAX_PEERS = 200;
-const OVPN_SERVER_DEFAULT_PORT = 1194;
-const OVPN_SERVER_DEFAULT_NETWORK = '10.221.0.0/24';
-const CYCLE_PROTOCOLS = [...PROTOCOLS, 'server', 'ovpn-server', 'sstp-server'];
-const HUB_PROTOCOLS = ['server', 'ovpn-server', 'sstp-server'];
+const CYCLE_PROTOCOLS = [...PROTOCOLS, 'server', 'sstp-server'];
+const HUB_PROTOCOLS = ['server', 'sstp-server'];
 // SSTP Server: TCP 443 (paling mudah menembus firewall). Subnet 10.222.0.0/24 tidak dipakai protokol lain.
 const SSTP_SERVER_DEFAULT_PORT = 443;
 const SSTP_SERVER_DEFAULT_NETWORK = '10.222.0.0/24';
@@ -1009,7 +993,7 @@ function renderL2tpOptions(cfg) {
   ].join('\n');
 }
 
-function validateSstpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, OVPN_SERVER_DEFAULT_NETWORK, '10.210.0.0/24'] } = {}) {
+function validateSstpServer(input, { avoidCidrs = [SERVER_DEFAULT_ADDRESS, '10.221.0.0/24', '10.210.0.0/24'] } = {}) {
   const source = input || {};
   const endpointRaw = String(source.public_endpoint || '').trim();
   let endpoint = '';
@@ -1200,17 +1184,6 @@ function wireguardScriptBundle(server, peer) {
     notes.push('Private key router belum tersimpan. Ganti ISI_PRIVATE_KEY_ROUTER dengan private key perangkat sebelum menempel.');
   }
   return scriptResponse({ v7: renderMikrotikScript(server, peer), notes });
-}
-
-function openvpnScriptBundle(server, peer) {
-  return scriptResponse({
-    v6: renderOvpnMikrotikScript(server, peer, 'v6'),
-    v7: renderOvpnMikrotikScript(server, peer, 'v7'),
-    notes: [
-      'RouterOS v6: tanpa parameter protocol (klien OVPN v6 selalu TCP), cipher=aes256 auth=sha1.',
-      'RouterOS v7: protocol=tcp, cipher=aes256-cbc auth=sha1.',
-    ],
-  });
 }
 
 function sstpServerScriptBundle(server, peer) {
@@ -1786,79 +1759,12 @@ function cidrOverlaps(leftText, rightText) {
   return left.network < right.network + right.size && right.network < left.network + left.size;
 }
 
-function validateOvpnServer(input, { avoidCidr = null } = {}) {
-  const source = input || {};
-  const endpointRaw = String(source.public_endpoint || '').trim();
-  let endpoint = '';
-  if (endpointRaw) {
-    if (endpointRaw.includes(':')) {
-      fail('Endpoint publik diisi tanpa port. Port ada di kolom tersendiri.', 'public_endpoint');
-    }
-    endpoint = parseHostPort(endpointRaw, {
-      portRequired: false, field: 'public_endpoint', label: 'Endpoint publik',
-    }).host;
-  }
-  const port = source.listen_port == null || source.listen_port === ''
-    ? OVPN_SERVER_DEFAULT_PORT
-    : Number(source.listen_port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    fail('Port TCP harus 1-65535.', 'listen_port');
-  }
-  const networkText = String(source.network || OVPN_SERVER_DEFAULT_NETWORK).trim();
-  const parsed = parseCidr(networkText, { minPrefix: 16 });
-  if (!parsed) {
-    fail('Subnet harus IPv4 dengan prefix /16 sampai /30, misalnya 10.221.0.0/24.', 'network');
-  }
-  if (parsed.ip !== parsed.network || parsed.prefix > 30) {
-    fail('Isi alamat jaringan dengan prefix /16 sampai /30, misalnya 10.221.0.0/24.', 'network');
-  }
-  if (!isHost(formatIPv4(parsed.network + 1))) {
-    fail('Subnet tidak boleh memakai alamat loopback, 0.0.0.0, atau multicast.', 'network');
-  }
-  if (avoidCidr && cidrOverlaps(parsed.cidr, avoidCidr)) {
-    fail('Subnet OpenVPN bentrok dengan subnet WireGuard Server.', 'network');
-  }
-  return {
-    public_endpoint: endpoint,
-    listen_port: port,
-    network: parsed.cidr,
-    netmask: prefixToMask(parsed.prefix),
-    server_ip: formatIPv4(parsed.network + 1),
-  };
-}
-
 function generateOvpnPassword() {
   let password = '';
   while (password.length < 16) {
     password += crypto.randomBytes(24).toString('base64').replace(/[^A-Za-z0-9]/g, '');
   }
   return password.slice(0, 16);
-}
-
-function validateOvpnPeer(input, existing = null) {
-  const source = input || {};
-  const name = String(source.name || '').trim();
-  if (!PEER_NAME_RE.test(name)) {
-    fail('Nama router 1-40 karakter: huruf, angka, spasi, titik, garis, atau garis bawah.', 'name');
-  }
-  const username = String(source.username || '').trim();
-  if (!OVPN_USER_RE.test(username)) {
-    fail('Username 1-32 karakter: huruf, angka, titik, garis, atau garis bawah.', 'username');
-  }
-  let password = source.password == null ? '' : String(source.password);
-  if (!password && existing?.password) {
-    password = existing.password;
-  }
-  if (!password) {
-    password = generateOvpnPassword();
-  }
-  if (!OVPN_PASS_RE.test(password)) {
-    fail('Password 8-64 karakter huruf dan angka.', 'password');
-  }
-  const enabled = source.enabled == null
-    ? (existing ? existing.enabled !== false : true)
-    : source.enabled === true || source.enabled === 1 || source.enabled === '1';
-  return { name, username, password, enabled };
 }
 
 function allocateOvpnAddress(networkText, usedAddresses) {
@@ -1875,74 +1781,6 @@ function allocateOvpnAddress(networkText, usedAddresses) {
   }
   fail('Tidak ada alamat kosong di subnet OpenVPN Server.', 'address');
   return '';
-}
-
-function renderOvpnAuthScript() {
-  return [
-    '#!/bin/sh',
-    'set -u',
-    'FILE=${1:-}',
-    '[ -n "$FILE" ] && [ -f "$FILE" ] || exit 1',
-    'USER=$(sed -n "1p" "$FILE")',
-    'PASS=$(sed -n "2p" "$FILE")',
-    'case "$USER" in',
-    '  *[!A-Za-z0-9._-]*|"") exit 1 ;;',
-    'esac',
-    'CRED="/etc/openvpn/server/raniah-users/$USER"',
-    '[ -f "$CRED" ] || exit 1',
-    'STORED=$(cat "$CRED")',
-    '[ "$PASS" = "$STORED" ] && exit 0',
-    'exit 1',
-    '',
-  ].join('\n');
-}
-
-function renderOvpnServer(server) {
-  const cfg = validateOvpnServer(server);
-  return [
-    '# Dibuat otomatis oleh RANIAH. OpenVPN server untuk MikroTik RouterOS v6.',
-    'proto tcp-server',
-    `port ${cfg.listen_port}`,
-    'dev tun-ovpn-srv',
-    'topology subnet',
-    `server ${cfg.network.split('/')[0]} ${cfg.netmask}`,
-    `ca ${PATHS.ovpnServerCa}`,
-    `cert ${PATHS.ovpnServerCert}`,
-    `key ${PATHS.ovpnServerKey}`,
-    `dh ${PATHS.ovpnServerDh}`,
-    'cipher AES-256-CBC',
-    'data-ciphers AES-256-CBC',
-    'data-ciphers-fallback AES-256-CBC',
-    'auth SHA1',
-    'tls-version-min 1.0',
-    'tls-cipher DEFAULT:@SECLEVEL=0',
-    'keepalive 10 30',
-    'persist-key',
-    'persist-tun',
-    'verify-client-cert none',
-    'username-as-common-name',
-    'script-security 2',
-    `auth-user-pass-verify ${PATHS.ovpnServerAuth} via-file`,
-    `client-config-dir ${PATHS.ovpnServerCcd}`,
-    `status ${PATHS.ovpnServerStatus} 5`,
-    'status-version 2',
-    'verb 3',
-    '',
-  ].join('\n');
-}
-
-function renderOvpnServerOverride() {
-  return [
-    '[Unit]',
-    'After=network-online.target',
-    'Wants=network-online.target',
-    '',
-    '[Service]',
-    'ExecStartPre=/bin/mkdir -p /run/openvpn-server',
-    'LimitNPROC=infinity',
-    'TasksMax=infinity',
-    '',
-  ].join('\n');
 }
 
 const RADIUS_SECRET_RE = /^[A-Za-z0-9]{20,32}$/;
@@ -2006,171 +1844,6 @@ function renderRadiusClientLines(serverIp, peerIp, peer) {
   ];
 }
 
-// OpenVPN client. Server memakai proto tcp-server, cipher AES-256-CBC, auth SHA1.
-// RouterOS v6 tidak punya parameter protocol (klien selalu TCP) dan nama cipher-nya aes256.
-// RouterOS v7 wajib protocol=tcp (default v7 adalah UDP) dan nama cipher-nya aes256-cbc.
-function renderOvpnMikrotikScript(server, peer, rosVersion = 'v7') {
-  const cfg = validateOvpnServer(server);
-  if (!cfg.public_endpoint) {
-    fail('Isi endpoint publik sebelum menyalin script.', 'public_endpoint');
-  }
-  const checked = validateOvpnPeer(peer, peer);
-  const iface = 'ovpn-raniah';
-  const peerIp = String(peer.address || '').split('/')[0];
-  const version = rosVersion === 'v6' ? 'v6' : 'v7';
-  const cipher = version === 'v6' ? 'aes256' : 'aes256-cbc';
-  const fallback = version === 'v6' ? 'aes256-cbc' : 'aes256';
-  const target = `[find name=${iface}]`;
-  // Satu perintah `set` dengan banyak parameter gagal TOTAL bila satu nama parameter tidak ada di
-  // versi RouterOS itu (mis. protocol/verify-server-certificate di v6), sehingga connect-to ikut
-  // tidak terpasang dan interface berhenti di status "connecting" tanpa mengirim paket.
-  // Karena itu parameter dipisah: dasar (pasti ada) dulu, lalu yang berbeda antar versi dibungkus
-  // :do/on-error supaya yang tidak dikenal hanya dilewati.
-  return [
-    `# RANIAH OpenVPN client untuk ${checked.name} (RouterOS ${version})`,
-    `:if ([:len [/interface ovpn-client find name=${iface}]] = 0) do={/interface ovpn-client add name=${iface} connect-to=${cfg.public_endpoint} disabled=yes}`,
-    `/interface ovpn-client set ${target} connect-to=${cfg.public_endpoint} port=${cfg.listen_port} user=${checked.username} password=${checked.password} add-default-route=no comment="Auto by Billing"`,
-    `:do {/interface ovpn-client set ${target} protocol=tcp} on-error={}`,
-    `:do {/interface ovpn-client set ${target} mode=ip} on-error={}`,
-    `:do {/interface ovpn-client set ${target} cipher=${cipher}} on-error={:do {/interface ovpn-client set ${target} cipher=${fallback}} on-error={}}`,
-    `:do {/interface ovpn-client set ${target} auth=sha1} on-error={}`,
-    `:do {/interface ovpn-client set ${target} certificate=none} on-error={}`,
-    `:do {/interface ovpn-client set ${target} verify-server-certificate=no} on-error={}`,
-    `/interface ovpn-client enable ${target}`,
-    `/ip route add dst-address=${cfg.network} gateway=${iface} comment="Auto by Billing: subnet VPN/RADIUS"`,
-    ...renderRadiusClientLines(cfg.server_ip, peerIp, peer),
-    '# Opsional - verifikasi sertifikat server: unduh CA dari menu OpenVPN Server (Unduh CA), lalu',
-    '#   /certificate import file-name=raniah-ovpn-ca.crt',
-    `#   /interface ovpn-client set ${target} verify-server-certificate=yes`,
-    '',
-  ].join('\n');
-}
-
-function ovpnServerFirewallSpec(confText) {
-  const portMatch = /^port (\d+)$/m.exec(String(confText || ''));
-  const serverMatch = /^server (\d{1,3}(?:\.\d{1,3}){3}) (\d{1,3}(?:\.\d{1,3}){3})$/m.exec(String(confText || ''));
-  if (!portMatch || !serverMatch) {
-    return null;
-  }
-  const port = Number(portMatch[1]);
-  const prefix = maskToPrefix(serverMatch[2]);
-  const parsed = prefix == null ? null : parseCidr(`${serverMatch[1]}/${prefix}`, { minPrefix: 16 });
-  if (!parsed || port < 1 || port > 65535) {
-    return null;
-  }
-  return { port, network: parsed.cidr };
-}
-
-function ensureOvpnPki(dir, { exec = execFileSync, existsSync = fs.existsSync } = {}) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const caKey = path.join(dir, 'ca.key');
-  const caCrt = path.join(dir, 'ca.crt');
-  const serverKey = path.join(dir, 'server.key');
-  const serverCrt = path.join(dir, 'server.crt');
-  const serverCsr = path.join(dir, 'server.csr');
-  const dh = path.join(dir, 'dh.pem');
-  const ready = [caKey, caCrt, serverKey, serverCrt, dh].every((file) => existsSync(file));
-  if (ready) {
-    return;
-  }
-  if (!existsSync('/usr/bin/openssl')) {
-    const error = new Error('openssl belum terpasang. Jalankan: sudo apt-get install -y openssl');
-    error.status = 503;
-    throw error;
-  }
-  const run = (args) => exec('openssl', args, { timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] });
-  if (!existsSync(caKey)) {
-    run(['genrsa', '-out', caKey, '2048']);
-    fs.chmodSync(caKey, 0o600);
-  }
-  if (!existsSync(caCrt)) {
-    run(['req', '-x509', '-new', '-nodes', '-key', caKey, '-sha256', '-days', '3650', '-subj', '/CN=RANIAH-OVPN-CA', '-out', caCrt]);
-    fs.chmodSync(caCrt, 0o644);
-  }
-  if (!existsSync(serverKey)) {
-    run(['genrsa', '-out', serverKey, '2048']);
-    fs.chmodSync(serverKey, 0o600);
-  }
-  if (!existsSync(serverCrt)) {
-    run(['req', '-new', '-key', serverKey, '-subj', '/CN=raniah-ovpn-server', '-out', serverCsr]);
-    const ext = path.join(dir, 'server.ext');
-    fs.writeFileSync(ext, 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n', { mode: 0o644 });
-    run(['x509', '-req', '-in', serverCsr, '-CA', caCrt, '-CAkey', caKey, '-CAcreateserial', '-out', serverCrt, '-days', '3650', '-sha256', '-extfile', ext]);
-    fs.chmodSync(serverCrt, 0o644);
-  }
-  if (!existsSync(dh)) {
-    run(['dhparam', '-dsaparam', '-out', dh, '2048']);
-    fs.chmodSync(dh, 0o644);
-  }
-}
-
-function replaceNamedFiles(dir, files, mode, dirMode) {
-  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
-  fs.chmodSync(dir, dirMode);
-  const keep = new Set(Object.keys(files));
-  if (fs.existsSync(dir)) {
-    for (const name of fs.readdirSync(dir)) {
-      if (!keep.has(name) && OVPN_USER_RE.test(name)) {
-        fs.rmSync(path.join(dir, name), { force: true });
-      }
-    }
-  }
-  for (const [name, content] of Object.entries(files)) {
-    writeAtomic(path.join(dir, name), content.endsWith('\n') ? content : `${content}\n`, mode, dirMode);
-  }
-}
-
-function applyOvpnServerToDisk(server, peers, { root = '', exec = execFileSync, existsSync = fs.existsSync } = {}) {
-  const cfg = validateOvpnServer(server);
-  const list = Array.isArray(peers) ? peers : [];
-  if (list.length > SERVER_MAX_PEERS) {
-    fail(`Maksimal ${SERVER_MAX_PEERS} peer OpenVPN.`, 'peers');
-  }
-  const users = new Set();
-  const addresses = new Set();
-  const checked = list.map((peer) => {
-    const row = validateOvpnPeer(peer, peer);
-    if (users.has(row.username)) {
-      fail(`Username ${row.username} dobel.`, 'username');
-    }
-    users.add(row.username);
-    const ip = parseIPv4(String(peer.address || '').split('/')[0]);
-    const network = parseCidr(cfg.network, { minPrefix: 16 });
-    if (ip === null || ip <= network.network + 1 || ip >= network.network + network.size - 1) {
-      fail(`Alamat ${peer.address || ''} di luar subnet OpenVPN Server.`, 'address');
-    }
-    if (addresses.has(ip)) {
-      fail(`Alamat ${peer.address} dobel.`, 'address');
-    }
-    addresses.add(ip);
-    return { ...row, address: formatIPv4(ip) };
-  });
-  const at = (target) => path.join(root, target);
-  ensureOvpnPki(at(PATHS.ovpnServerPki), { exec, existsSync });
-  const written = [];
-  const put = (target, content, mode, dirMode = 0o755) => {
-    writeAtomic(at(target), content, mode, dirMode);
-    written.push(target);
-  };
-  put(PATHS.ovpnServer, renderOvpnServer(cfg), 0o600, 0o700);
-  put(PATHS.ovpnServerAuth, renderOvpnAuthScript(), 0o755);
-  put(PATHS.ovpnServerOverride, renderOvpnServerOverride(), 0o644);
-  const userFiles = {};
-  const ccdFiles = {};
-  for (const peer of checked) {
-    if (!peer.enabled) {
-      continue;
-    }
-    userFiles[peer.username] = `${peer.password}\n`;
-    ccdFiles[peer.username] = `ifconfig-push ${peer.address} ${cfg.netmask}\n`;
-  }
-  replaceNamedFiles(at(PATHS.ovpnServerUsers), userFiles, 0o600, 0o700);
-  replaceNamedFiles(at(PATHS.ovpnServerCcd), ccdFiles, 0o644, 0o755);
-  written.push(PATHS.ovpnServerUsers, PATHS.ovpnServerCcd);
-  reloadSystemd(exec, root);
-  return written;
-}
-
 function serverFirewallSpec(confText) {
   const portMatch = /^ListenPort = (\d+)$/m.exec(String(confText || ''));
   const addressMatch = /^Address = ([0-9.]+\/\d+)$/m.exec(String(confText || ''));
@@ -2231,41 +1904,6 @@ async function syncServerFirewall(mode, deps, exec) {
     throw cycleError(500, `ufw gagal mengizinkan subnet ${spec.network}${detail ? `: ${detail}` : ''}.`);
   }
   writeText(PATHS.wgServerUfw, `${portRule}\nfrom ${spec.network}\n`);
-}
-
-async function syncOvpnServerFirewall(mode, deps, exec) {
-  const readText = deps.readText || defaultReadText;
-  const writeText = deps.writeText || defaultWriteText;
-  const previous = String(readText(PATHS.ovpnServerUfw) || '').split('\n').map((line) => line.trim()).filter(Boolean);
-  for (const rule of previous) {
-    if (/^\d{1,5}\/tcp$/.test(rule)) {
-      // eslint-disable-next-line no-await-in-loop
-      await exec('ufw', ['--force', 'delete', 'allow', rule], { timeout: 20000 });
-    } else if (/^from \d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(rule)) {
-      // eslint-disable-next-line no-await-in-loop
-      await exec('ufw', ['--force', 'delete', 'allow', 'from', rule.slice(5)], { timeout: 20000 });
-    }
-  }
-  if (mode !== 'up') {
-    writeText(PATHS.ovpnServerUfw, '');
-    return;
-  }
-  const spec = ovpnServerFirewallSpec(readText(PATHS.ovpnServer));
-  if (!spec) {
-    throw cycleError(500, 'raniah-server.conf belum ada. Simpan pengaturan OpenVPN Server dulu.');
-  }
-  const portRule = `${spec.port}/tcp`;
-  const opened = await exec('ufw', ['allow', portRule, 'comment', 'OpenVPN VPN server'], { timeout: 20000 });
-  if (!opened.ok) {
-    const detail = (opened.stderr || opened.stdout || '').trim().slice(0, 200);
-    throw cycleError(500, `ufw gagal membuka ${portRule}${detail ? `: ${detail}` : ''}.`);
-  }
-  const subnet = await exec('ufw', ['allow', 'from', spec.network, 'comment', 'Subnet OpenVPN server'], { timeout: 20000 });
-  if (!subnet.ok) {
-    const detail = (subnet.stderr || subnet.stdout || '').trim().slice(0, 200);
-    throw cycleError(500, `ufw gagal mengizinkan subnet ${spec.network}${detail ? `: ${detail}` : ''}.`);
-  }
-  writeText(PATHS.ovpnServerUfw, `${portRule}\nfrom ${spec.network}\n`);
 }
 
 async function syncSstpServerFirewall(mode, deps, exec) {
@@ -2335,7 +1973,6 @@ const TEARDOWN = {
   sstp: { pkill: ['raniah-sstp'] },
   l2tp: { pkill: ['options.l2tpd.client'] },
   server: { pkill: [] },
-  'ovpn-server': { pkill: ['/etc/openvpn/server/raniah-server.conf'] },
   'sstp-server': { pkill: ['options.sstpd', '/opt/raniah-sstp/venv/bin/sstpd'] },
 };
 
@@ -2603,7 +2240,7 @@ async function cycleVpn(protocol, action, deps = {}) {
   }
 
   if (action === 'start' || action === 'restart') {
-    if (protocol === 'ovpn-server') {
+    if (protocol === 'sstp-server') {
       const reloaded = await exec('systemctl', ['daemon-reload'], { timeout: 15000 });
       if (!reloaded.ok) {
         const detail = (reloaded.stderr || reloaded.stdout || '').trim().slice(0, 240);
@@ -2624,12 +2261,6 @@ async function cycleVpn(protocol, action, deps = {}) {
   }
   if (protocol === 'server' && (action === 'start' || action === 'restart')) {
     await syncServerFirewall('up', deps, exec);
-  }
-  if (protocol === 'ovpn-server' && (action === 'stop' || action === 'disable')) {
-    await syncOvpnServerFirewall('down', deps, exec);
-  }
-  if (protocol === 'ovpn-server' && (action === 'start' || action === 'restart')) {
-    await syncOvpnServerFirewall('up', deps, exec);
   }
   return { ok: true, protocol, action };
 }
@@ -2693,8 +2324,6 @@ module.exports = {
   CYCLE_PROTOCOLS,
   SERVER_DEFAULT_PORT,
   SERVER_DEFAULT_ADDRESS,
-  OVPN_SERVER_DEFAULT_PORT,
-  OVPN_SERVER_DEFAULT_NETWORK,
   SSTP_SERVER_DEFAULT_PORT,
   SSTP_SERVER_DEFAULT_NETWORK,
   HUB_PROTOCOLS,
@@ -2711,13 +2340,7 @@ module.exports = {
   validateChrNas,
   renderChrMikrotikScript,
   applyServerToDisk,
-  validateOvpnServer,
-  validateOvpnPeer,
   allocateOvpnAddress,
-  renderOvpnServer,
-  renderOvpnAuthScript,
-  renderOvpnMikrotikScript,
-  applyOvpnServerToDisk,
   validateSstpServer,
   validateSstpPeer,
   allocateSstpAddress,
@@ -2728,7 +2351,6 @@ module.exports = {
   sstpServerFirewallSpec,
   scriptResponse,
   wireguardScriptBundle,
-  openvpnScriptBundle,
   sstpServerScriptBundle,
   chrScriptBundle,
   applySstpServerToDisk,

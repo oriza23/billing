@@ -176,7 +176,7 @@ function VpnOvpnServer() {
       const { data: body } = await api.get(`${API}/peers/${row.id}/script`)
       const shown = await showVpnScriptModal({
         title: `Script MikroTik · ${row.name}`,
-        subtitle: 'Pilih tab RouterOS v6 atau v7. v6 tanpa parameter protocol dan memakai cipher=aes256. v7 memakai protocol=tcp dan cipher=aes256-cbc. Baris RADIUS dan route ke subnet VPN sudah aktif.',
+        subtitle: 'Pilih tab RouterOS v6 atau v7. v6 tanpa parameter protocol dan memakai cipher=aes256. v7 memakai protocol=tcp dan cipher=aes256-cbc. Baris RADIUS dan route ke subnet VPN sudah aktif. Skrip aman ditempel berulang: interface ovpn-raniah yang sudah ada hanya diperbarui lalu di-enable, tidak dibuat dobel.',
         body,
       })
       if (!shown) throw new Error('Server tidak mengirim isi script.')

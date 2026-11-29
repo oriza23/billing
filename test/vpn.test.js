@@ -1792,9 +1792,14 @@ test('openvpn server: conf ROS v6, IP statis, script, dan rahasia tidak masuk da
   const peerRow = { ...peer, address: first, radius_secret: 'Abcd1234SecretValue1234' };
   const scriptV6 = cfg.renderOvpnMikrotikScript(server, peerRow, 'v6');
   const scriptV7 = cfg.renderOvpnMikrotikScript(server, peerRow, 'v7');
-  assert.match(scriptV6, /\/interface ovpn-client add name=ovpn-raniah connect-to=vpn\.contoh\.net port=1194 mode=ip user=nas-kantor password=Rahasia123 cipher=aes256 auth=sha1 add-default-route=no/);
+  // Script idempoten: `add` hanya bila interface belum ada (disabled=yes), lalu diset, lalu di-enable.
+  assert.match(scriptV6, /^:if \(\[:len \[\/interface ovpn-client find name=ovpn-raniah\]\] = 0\) do=\{\/interface ovpn-client add name=ovpn-raniah connect-to=vpn\.contoh\.net disabled=yes\}$/m);
+  assert.match(scriptV6, /mode=ip user=nas-kantor password=Rahasia123 cipher=aes256 auth=sha1 add-default-route=no certificate=none verify-server-certificate=no/);
   assert.doesNotMatch(scriptV6, /protocol=/);
-  assert.match(scriptV7, /\/interface ovpn-client add name=ovpn-raniah connect-to=vpn\.contoh\.net port=1194 mode=ip protocol=tcp user=nas-kantor password=Rahasia123 cipher=aes256-cbc auth=sha1 add-default-route=no/);
+  assert.match(scriptV7, /port=1194 protocol=tcp mode=ip user=nas-kantor password=Rahasia123 cipher=aes256-cbc auth=sha1 add-default-route=no certificate=none verify-server-certificate=no/);
+  assert.match(scriptV7, /^\/interface ovpn-client enable \[find name=ovpn-raniah\]$/m);
+  // Menempel ulang tidak boleh memanggil `add` dua kali (penyebab "already have").
+  assert.equal(scriptV7.match(/ovpn-client add/g).length, 1);
   const script = scriptV7;
   assert.match(script, /\/ip route add dst-address=10\.221\.0\.0\/24 gateway=ovpn-raniah/);
   assert.match(script, /comment="Auto by Billing"/);

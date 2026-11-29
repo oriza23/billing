@@ -2018,12 +2018,17 @@ function renderOvpnMikrotikScript(server, peer, rosVersion = 'v7') {
   const iface = 'ovpn-raniah';
   const peerIp = String(peer.address || '').split('/')[0];
   const version = rosVersion === 'v6' ? 'v6' : 'v7';
-  const client = version === 'v6'
-    ? `/interface ovpn-client add name=${iface} connect-to=${cfg.public_endpoint} port=${cfg.listen_port} mode=ip user=${checked.username} password=${checked.password} cipher=aes256 auth=sha1 add-default-route=no disabled=no certificate=none comment="Auto by Billing"`
-    : `/interface ovpn-client add name=${iface} connect-to=${cfg.public_endpoint} port=${cfg.listen_port} mode=ip protocol=tcp user=${checked.username} password=${checked.password} cipher=aes256-cbc auth=sha1 add-default-route=no disabled=no certificate=none comment="Auto by Billing"`;
+  // Parameter profil diset terpisah (bukan di baris add). Menempel ulang skrip jadi aman:
+  // bila interface ovpn-raniah sudah ada, `add` tidak dipanggil lagi sehingga tidak gagal
+  // "already have", dan interface yang tertinggal nonaktif tetap dihidupkan kembali.
+  const profile = version === 'v6'
+    ? `mode=ip user=${checked.username} password=${checked.password} cipher=aes256 auth=sha1`
+    : `protocol=tcp mode=ip user=${checked.username} password=${checked.password} cipher=aes256-cbc auth=sha1`;
   return [
     `# RANIAH OpenVPN client untuk ${checked.name} (RouterOS ${version})`,
-    client,
+    `:if ([:len [/interface ovpn-client find name=${iface}]] = 0) do={/interface ovpn-client add name=${iface} connect-to=${cfg.public_endpoint} disabled=yes}`,
+    `/interface ovpn-client set [find name=${iface}] connect-to=${cfg.public_endpoint} port=${cfg.listen_port} ${profile} add-default-route=no certificate=none verify-server-certificate=no comment="Auto by Billing"`,
+    `/interface ovpn-client enable [find name=${iface}]`,
     `/ip route add dst-address=${cfg.network} gateway=${iface} comment="Auto by Billing: subnet VPN/RADIUS"`,
     ...renderRadiusClientLines(cfg.server_ip, peerIp, peer),
     '# Opsional - verifikasi sertifikat server: unduh CA dari menu OpenVPN Server (Unduh CA), lalu',

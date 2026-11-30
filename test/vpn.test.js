@@ -1664,6 +1664,36 @@ test('install.sh: UFW membuka SSH (port dari sshd, bukan profil OpenSSH), web, R
   assert.doesNotMatch(block, /ufw (delete|reset)/);
 });
 
+test('wireguard wizard: script tahap 1-4 dan listen port di conf client', () => {
+  const s1 = cfg.wireguardWizardStage1Script({
+    router_name: 'CHR', mikrotik_tunnel_address: '10.10.99.1/24', hub_chr: true, chr_wg_port: 51820,
+  });
+  assert.match(s1, /interface wireguard add name=wg-raniah/);
+  assert.match(s1, /SALIN PUBLIC KEY/);
+  assert.match(s1, /dst-port=51820/);
+  const chrPair = cfg.generateKeypair();
+  const vpsPair = cfg.generateKeypair();
+  const wg = cfg.validateWireguardWizardStage2({
+    endpoint: '203.0.113.10:51820',
+    server_public_key: chrPair.public_key,
+    private_key: vpsPair.private_key,
+    address: '10.10.99.2/24',
+    allowed_ips: '10.10.99.0/24',
+  }, null, { vps_public_key: vpsPair.public_key, vps_public_ip: '198.51.100.9' });
+  const rendered = cfg.renderWireguard(wg);
+  assert.match(rendered, /^ListenPort = 3447$/m);
+  const s3 = cfg.wireguardWizardStage3Script({
+    vps_public_key: vpsPair.public_key,
+    vps_public_ip: '198.51.100.9',
+    vps_listen_port: 3447,
+    subnet: '10.10.99.0/24',
+    vps_tunnel_ip: '10.10.99.2',
+  });
+  assert.match(s3, /endpoint-address=198\.51\.100\.9 endpoint-port=3447/);
+  const s4 = cfg.wireguardWizardStage4Script('10.10.99.2', '10.10.99.1', 'Abcd1234SecretValue1234');
+  assert.match(s4, /use-radius=yes/);
+});
+
 test('wg server: subnet, alokasi IP peer, conf tanpa PostUp, script RouterOS', () => {
   const pair = cfg.generateKeypair();
   const server = cfg.validateServer({

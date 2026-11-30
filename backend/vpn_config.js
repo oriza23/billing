@@ -54,6 +54,7 @@ const PATHS = {
   l2tpIpsec: '/etc/swanctl/conf.d/raniah-l2tp.conf',
   l2tpUnit: '/etc/systemd/system/raniah-l2tp.service',
   wgOverride: '/etc/systemd/system/wg-quick@wg-billing.service.d/override.conf',
+  wgClientUfw: '/etc/wireguard/wg-billing.ufw',
   ovpnOverride: '/etc/systemd/system/openvpn-client@raniah-vpn.service.d/override.conf',
   wgServer: '/etc/wireguard/wg-server.conf',
   wgServerOverride: '/etc/systemd/system/wg-quick@wg-server.service.d/override.conf',
@@ -99,6 +100,8 @@ const OVPN_TLS_MIN = '1.2';
 // WireGuard: MTU 1380 aman melewati PPPoE; keepalive 15 detik menjaga NAT mapping tetap hidup.
 const WG_DEFAULT_MTU = 1380;
 const WG_DEFAULT_KEEPALIVE = 15;
+const WG_CLIENT_DEFAULT_LISTEN_PORT = 3447;
+const WG_WIZARD_IFACE = 'wg-raniah';
 // pppd (SSTP dan L2TP): deteksi link mati 5 dtk x 3 = 15 dtk, lalu systemd menyambung ulang 3 dtk kemudian.
 const PPP_MTU = 1400;
 const PPP_LCP_ECHO_INTERVAL = 5;
@@ -398,6 +401,180 @@ function validateWireguard(input = {}, existing = null) {
   };
 }
 
+function mikrotikTunnelIpFromBilling(addressText) {
+  const client = parseCidr(text(addressText), { minPrefix: MIN_ROUTE_PREFIX });
+  if (!client) {
+    return '10.10.99.1/24';
+  }
+  const peerIp = client.ip > client.network + 1 ? client.ip - 1 : client.network + 1;
+  return `${formatIPv4(peerIp)}/${client.prefix}`;
+}
+
+function wireguardSubnetFromProfile(cfg) {
+  const route = String(cfg?.allowed_ips || '').split(/[\s,]+/).filter(Boolean)[0];
+  if (route && parseCidr(route, { minPrefix: MIN_ROUTE_PREFIX })) {
+    return route;
+  }
+  const addr = parseCidr(cfg?.address, { minPrefix: MIN_ROUTE_PREFIX });
+  if (addr) {
+    return `${formatIPv4(addr.network)}/${addr.prefix}`;
+  }
+  return '10.10.99.0/24';
+}
+
+function mikrotikTunnelHost(cfg) {
+  const row = String(cfg?.wizard_mikrotik_address || mikrotikTunnelIpFromBilling(cfg?.address));
+  return row.split('/')[0];
+}
+
+function billingTunnelHost(cfg) {
+  return String(cfg?.address || '').split('/')[0];
+}
+
+function validateWireguardWizardStage2(input = {}, existing = null, refs = {}) {
+  const base = validateWireguard(input, existing);
+  const vpsPublicKey = text(refs.vps_public_key);
+  if (vpsPublicKey && base.server_public_key === vpsPublicKey) {
+    fail('Public Key MikroTik tidak boleh sama dengan Public Key server billing (VPS).', 'server_public_key');
+  }
+  const endpoint = parseHostPort(base.endpoint, {
+    portRequired: true, field: 'endpoint', label: 'Endpoint CHR',
+  });
+  const vpsIp = vpnConfigParseIPv4(text(refs.vps_public_ip));
+  if (vpsIp !== null && endpoint.ip === vpsIp) {
+    fail('Endpoint CHR tidak boleh sama dengan IP publik VPS (menyebabkan loopback).', 'endpoint');
+  }
+  const listenPortRaw = input.listen_port ?? existing?.listen_port ?? WG_CLIENT_DEFAULT_LISTEN_PORT;
+  const listenPort = Number(listenPortRaw);
+  if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+    fail('Listen port VPS harus 1-65535.', 'listen_port');
+  }
+  const routerName = text(input.router_name ?? input.wizard_router_name ?? existing?.wizard_router_name);
+  if (!PEER_NAME_RE.test(routerName || 'router-chr')) {
+    fail('Nama router tidak valid.', 'wizard_router_name');
+  }
+  const mikrotikAddress = text(input.wizard_mikrotik_address)
+    || parseCidr(text(input.mikrotik_tunnel_address), { minPrefix: MIN_ROUTE_PREFIX })?.host
+    || mikrotikTunnelIpFromBilling(base.address);
+  const mikrotikParsed = parseCidr(mikrotikAddress.includes('/') ? mikrotikAddress : `${mikrotikAddress}/32`, { minPrefix: 0 });
+  if (!mikrotikParsed) {
+    fail('IP tunnel MikroTik tidak valid.', 'wizard_mikrotik_address');
+  }
+  const hubChr = input.wizard_hub_chr === false || input.wizard_hub_chr === '0' ? false : (
+    input.wizard_hub_chr === true || input.wizard_hub_chr === '1' || existing?.wizard_hub_chr !== false
+  );
+  return {
+    ...base,
+    listen_port: listenPort,
+    wizard_router_name: routerName || 'router-chr',
+    wizard_mikrotik_address: mikrotikParsed.prefix === 32
+      ? `${formatIPv4(mikrotikParsed.ip)}/${parseCidr(base.address, { minPrefix: MIN_ROUTE_PREFIX })?.prefix || 24}`
+      : mikrotikAddress,
+    wizard_hub_chr: hubChr,
+    wizard_stage2_saved: true,
+    wizard_ping_ok: false,
+    vps_public_endpoint: text(refs.vps_public_ip) || text(existing?.vps_public_endpoint) || '',
+    radius_nas_secret: text(existing?.radius_nas_secret) || generateRadiusSecret(),
+  };
+}
+
+function vpnConfigParseIPv4(host) {
+  return parseIPv4(String(host || '').trim());
+}
+
+function wireguardWizardStage1Script(opts = {}) {
+  const mtu = Number(opts.mtu) || WG_DEFAULT_MTU;
+  const address = text(opts.mikrotik_tunnel_address) || '10.10.99.1/24';
+  const chrPort = Number(opts.chr_wg_port);
+  const wgComment = 'Auto by Billing';
+  const lines = [
+    '# RANIAH Billing — Tahap 1/4: buat interface WireGuard di MikroTik (RouterOS v7).',
+    `# Router: ${text(opts.router_name) || 'CHR'}`,
+    ':do { /interface wireguard peers remove [find where interface=wg-raniah] } on-error={}',
+    ':do { /interface wireguard remove [find where name=wg-raniah] } on-error={}',
+    ':do { /ip address remove [find where interface=wg-raniah] } on-error={}',
+    `/interface wireguard add name=${WG_WIZARD_IFACE} mtu=${mtu} listen-port=${MIKROTIK_WG_LISTEN_PORT} comment="${wgComment}"`,
+    `/ip address add address=${address} interface=${WG_WIZARD_IFACE} comment="${wgComment}"`,
+    ':put "=== SALIN PUBLIC KEY MIKROTIK INI KE WEB BILLING (Tahap 2) ==="',
+    `:put [/interface wireguard get [find name="${WG_WIZARD_IFACE}"] public-key]`,
+  ];
+  if (opts.hub_chr && Number.isInteger(chrPort) && chrPort >= 1 && chrPort <= 65535) {
+    lines.push(
+      `:do { /ip firewall filter add chain=input protocol=udp dst-port=${chrPort} action=accept place-before=0 comment="Allow WireGuard Billing" } on-error={}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function wireguardWizardStage3Script(opts = {}) {
+  const subnet = text(opts.subnet) || '10.10.99.0/24';
+  const vpsIp = text(opts.vps_public_ip);
+  const vpsPort = Number(opts.vps_listen_port);
+  const vpsKey = text(opts.vps_public_key);
+  const vpsTunnelIp = text(opts.vps_tunnel_ip);
+  if (!WG_KEY_RE.test(vpsKey) || !vpsIp || !Number.isInteger(vpsPort)) {
+    fail('Data VPS untuk script Tahap 3 belum lengkap. Selesaikan Tahap 2 dulu.', 'wizard');
+  }
+  return [
+    '# RANIAH Billing — Tahap 3/4: tambah peer VPS + tes ping.',
+    `/interface wireguard peers remove [find where interface=${WG_WIZARD_IFACE} and comment="Auto by Billing"]`,
+    `/interface wireguard peers add interface=${WG_WIZARD_IFACE} name="vps-raniah" public-key="${vpsKey}" endpoint-address=${vpsIp} endpoint-port=${vpsPort} allowed-address=${subnet} persistent-keepalive=25s comment="Auto by Billing"`,
+    `/ping ${vpsTunnelIp} count=4`,
+  ].join('\n');
+}
+
+function wireguardWizardStage4Script(serverIp, mikrotikIp, secret) {
+  if (!RADIUS_SECRET_RE.test(String(secret || ''))) {
+    fail('RADIUS secret belum siap.', 'radius_nas_secret');
+  }
+  return [
+    '# RANIAH Billing — Tahap 4/4: RADIUS & CoA.',
+    `/radius add service=ppp,hotspot address=${serverIp} secret="${secret}" timeout=3000ms src-address=${mikrotikIp} comment="Auto by Billing"`,
+    '/radius incoming set accept=yes port=3799',
+    '/ppp aaa set use-radius=yes accounting=yes interim-update=5m',
+    ':do { /ip hotspot profile set [find] use-radius=yes } on-error={}',
+  ].join('\n');
+}
+
+function clientWireguardFirewallSpec(confText) {
+  const portMatch = /^ListenPort = (\d+)$/m.exec(String(confText || ''));
+  if (!portMatch) {
+    return null;
+  }
+  const port = Number(portMatch[1]);
+  if (port < 1 || port > 65535) {
+    return null;
+  }
+  return { port };
+}
+
+async function syncClientWireguardFirewall(mode, deps, exec) {
+  const readText = deps.readText || defaultReadText;
+  const writeText = deps.writeText || defaultWriteText;
+  const previous = String(readText(PATHS.wgClientUfw) || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  for (const rule of previous) {
+    if (/^\d{1,5}\/udp$/.test(rule)) {
+      // eslint-disable-next-line no-await-in-loop
+      await exec('ufw', ['--force', 'delete', 'allow', rule], { timeout: 20000 });
+    }
+  }
+  if (mode !== 'up') {
+    writeText(PATHS.wgClientUfw, '');
+    return;
+  }
+  const spec = clientWireguardFirewallSpec(readText(PATHS.wireguard));
+  if (!spec) {
+    return;
+  }
+  const portRule = `${spec.port}/udp`;
+  const opened = await exec('ufw', ['allow', portRule, 'comment', 'WireGuard client (wizard)'], { timeout: 20000 });
+  if (!opened.ok) {
+    const detail = (opened.stderr || opened.stdout || '').trim().slice(0, 200);
+    throw cycleError(500, `ufw gagal membuka ${portRule}${detail ? `: ${detail}` : ''}.`);
+  }
+  writeText(PATHS.wgClientUfw, `${portRule}\n`);
+}
+
 function renderWireguard(cfg) {
   const lines = [
     HEADER,
@@ -405,6 +582,10 @@ function renderWireguard(cfg) {
     `PrivateKey = ${cfg.private_key}`,
     `Address = ${cfg.address}`,
   ];
+  const listenPort = Number(cfg.listen_port);
+  if (Number.isInteger(listenPort) && listenPort >= 1 && listenPort <= 65535) {
+    lines.push(`ListenPort = ${listenPort}`);
+  }
   // MTU manual menang; kosong berarti default 1380 (bukan default wg-quick yang mengikuti MTU WAN).
   lines.push(`MTU = ${cfg.mtu || WG_DEFAULT_MTU}`);
   lines.push(
@@ -2285,6 +2466,12 @@ async function cycleVpn(protocol, action, deps = {}) {
   if (protocol === 'server' && (action === 'start' || action === 'restart')) {
     await syncServerFirewall('up', deps, exec);
   }
+  if (protocol === 'wireguard' && (action === 'stop' || action === 'disable')) {
+    await syncClientWireguardFirewall('down', deps, exec);
+  }
+  if (protocol === 'wireguard' && (action === 'start' || action === 'restart')) {
+    await syncClientWireguardFirewall('up', deps, exec);
+  }
   return { ok: true, protocol, action };
 }
 
@@ -2382,6 +2569,8 @@ module.exports = {
   generatePresharedKey,
   MIN_ROUTE_PREFIX,
   WG_KEY_RE,
+  WG_CLIENT_DEFAULT_LISTEN_PORT,
+  WG_WIZARD_IFACE,
   VpnValidationError,
   parseIPv4,
   parseCidr,
@@ -2390,6 +2579,15 @@ module.exports = {
   derivePublicKey,
   publicKeyViaCrypto,
   validateWireguard,
+  validateWireguardWizardStage2,
+  mikrotikTunnelIpFromBilling,
+  wireguardSubnetFromProfile,
+  mikrotikTunnelHost,
+  billingTunnelHost,
+  wireguardWizardStage1Script,
+  wireguardWizardStage3Script,
+  wireguardWizardStage4Script,
+  syncClientWireguardFirewall,
   validateOpenvpn,
   validateSstp,
   validateL2tp,

@@ -3,6 +3,7 @@ const pool = require('../../database');
 const requireRole = require('../middleware/requireRole');
 const vpnConfig = require('../vpn_config');
 const vpn = require('../vpn');
+const radiusNas = require('../radius_nas');
 
 const router = express.Router();
 
@@ -94,6 +95,191 @@ router.post('/wg/keygen', (req, res) => {
     });
   } catch (error) {
     sendError(res, error, 'Gagal membuat keypair WireGuard.');
+  }
+});
+
+// GET /api/sistem/vpn/wireguard/wizard — status wizard + metadata tahap
+router.get('/wireguard/wizard', async (req, res) => {
+  try {
+    const { profiles } = await vpn.loadProfiles(pool);
+    const vpsPublicIp = await vpn.detectVpsPublicIp();
+    const wizard = vpn.buildWireguardWizardView(profiles, vpsPublicIp);
+    res.json({ success: true, wizard, profiles: vpn.publicProfiles(profiles) });
+  } catch (error) {
+    console.error('[vpn] wireguard wizard:', error);
+    res.status(500).json({ success: false, message: 'Gagal memuat wizard WireGuard.' });
+  }
+});
+
+// POST /api/sistem/vpn/wireguard/wizard/stage1/script
+router.post('/wireguard/wizard/stage1/script', (req, res) => {
+  try {
+    const body = req.body || {};
+    let chrPort;
+    if (text(body.endpoint)) {
+      const endpoint = vpnConfig.parseHostPort(text(body.endpoint), {
+        portRequired: false, field: 'endpoint', label: 'Endpoint CHR',
+      });
+      chrPort = endpoint.port;
+    }
+    const script = vpnConfig.wireguardWizardStage1Script({
+      router_name: body.router_name || body.wizard_router_name,
+      mikrotik_tunnel_address: body.wizard_mikrotik_address || body.mikrotik_tunnel_address,
+      mtu: body.mtu ? Number(body.mtu) : undefined,
+      hub_chr: body.wizard_hub_chr !== false,
+      chr_wg_port: chrPort,
+    });
+    res.json({ success: true, script_v7: script, script: script });
+  } catch (error) {
+    sendError(res, error, 'Gagal membuat script Tahap 1.');
+  }
+});
+
+function text(value) {
+  return String(value ?? '').trim();
+}
+
+// POST /api/sistem/vpn/wireguard/wizard/stage2/activate
+router.post('/wireguard/wizard/stage2/activate', async (req, res) => {
+  try {
+    const { profiles } = await vpn.loadProfiles(pool);
+    const existing = profiles.wireguard || null;
+    const body = { ...req.body };
+    if (!text(body.private_key) && !existing?.private_key) {
+      const pair = vpnConfig.generateKeypair();
+      body.private_key = pair.private_key;
+    }
+    if (!text(body.address)) {
+      body.address = '10.10.99.2/24';
+    }
+    if (!text(body.allowed_ips)) {
+      body.allowed_ips = '10.10.99.0/24';
+    }
+  const vpsPublicIp = text(body.vps_public_ip) || await vpn.detectVpsPublicIp();
+    let vpsPublicKey = '';
+    try {
+      const pk = text(body.private_key) || existing?.private_key;
+      if (pk) {
+        vpsPublicKey = vpnConfig.derivePublicKey(pk);
+      }
+    } catch {
+      vpsPublicKey = '';
+    }
+    const cfg = vpnConfig.validateWireguardWizardStage2(body, existing, {
+      vps_public_key: vpsPublicKey,
+      vps_public_ip: vpsPublicIp,
+    });
+    cfg.vps_public_endpoint = vpsPublicIp;
+    await vpn.service.applyConfig('wireguard', cfg);
+    await vpn.saveProfile(pool, 'wireguard', cfg, req.user?.username);
+    try {
+      await vpn.service.syncClientWireguardFirewallUp();
+    } catch (error) {
+      console.error('[vpn] ufw wg client:', error.message);
+    }
+    try {
+      await vpn.service.disconnect('wireguard');
+    } catch {
+      // unit belum jalan
+    }
+    await vpn.service.connect('wireguard', cfg);
+    const derivedKey = vpnConfig.derivePublicKey(cfg.private_key);
+    res.json({
+      success: true,
+      message: 'Peer WireGuard di VPS disimpan. Port UDP dibuka di UFW. Terapkan script Tahap 3 di MikroTik.',
+      vps_public_key: derivedKey,
+      vps_public_ip: vpsPublicIp,
+      vps_listen_port: cfg.listen_port,
+      wizard: vpn.buildWireguardWizardView({ wireguard: cfg }, vpsPublicIp),
+      profiles: vpn.publicProfiles({ ...profiles, wireguard: cfg }),
+    });
+  } catch (error) {
+    sendError(res, error, 'Gagal aktivasi Tahap 2 WireGuard.');
+  }
+});
+
+// GET /api/sistem/vpn/wireguard/wizard/stage3/script
+router.get('/wireguard/wizard/stage3/script', async (req, res) => {
+  try {
+    const { profiles } = await vpn.loadProfiles(pool);
+    const wg = profiles.wireguard;
+    if (!wg?.wizard_stage2_saved) {
+      return res.status(400).json({ success: false, message: 'Selesaikan Tahap 2 (Simpan Public Key & Aktifkan Peer) terlebih dulu.' });
+    }
+    const vpsPublicIp = wg.vps_public_endpoint || await vpn.detectVpsPublicIp();
+    const script = vpnConfig.wireguardWizardStage3Script({
+      vps_public_key: vpnConfig.derivePublicKey(wg.private_key),
+      vps_public_ip: vpsPublicIp,
+      vps_listen_port: wg.listen_port,
+      subnet: vpnConfig.wireguardSubnetFromProfile(wg),
+      vps_tunnel_ip: vpnConfig.billingTunnelHost(wg),
+    });
+    res.json({ success: true, script_v7: script, script });
+  } catch (error) {
+    sendError(res, error, 'Gagal membuat script Tahap 3.');
+  }
+});
+
+// POST /api/sistem/vpn/wireguard/test-connection
+router.post('/wireguard/test-connection', async (req, res) => {
+  try {
+    const { profiles } = await vpn.loadProfiles(pool);
+    const wg = profiles.wireguard;
+    if (!wg?.wizard_stage2_saved) {
+      return res.status(400).json({ success: false, message: 'Tahap 2 belum disimpan.' });
+    }
+    const result = await vpn.service.testWireguardWizardConnection(wg);
+    if (result.connected) {
+      const next = { ...wg, wizard_ping_ok: true };
+      await vpn.saveProfile(pool, 'wireguard', next, req.user?.username);
+      try {
+        await radiusNas.syncVpnPeer(pool, {
+          kind: 'chr',
+          peer: {
+            id: 1,
+            name: next.wizard_router_name || 'chr-wg',
+            address: `${vpnConfig.mikrotikTunnelHost(next)}/32`,
+            radius_secret: next.radius_nas_secret,
+            enabled: true,
+          },
+        });
+      } catch (error) {
+        console.error('[vpn] radius sync wizard:', error.message);
+      }
+    }
+    res.json({ success: true, ...result });
+  } catch (error) {
+    sendError(res, error, 'Gagal menguji koneksi WireGuard.');
+  }
+});
+
+// GET /api/sistem/vpn/wireguard/wizard/stage4/script
+router.get('/wireguard/wizard/stage4/script', async (req, res) => {
+  try {
+    const { profiles } = await vpn.loadProfiles(pool);
+    const wg = profiles.wireguard;
+    if (!wg?.wizard_stage2_saved) {
+      return res.status(400).json({ success: false, message: 'Selesaikan Tahap 2 terlebih dulu.' });
+    }
+    if (!wg.wizard_ping_ok) {
+      return res.status(400).json({
+        success: false,
+        message: 'Selesaikan tes ping WireGuard pada Tahap 3 terlebih dahulu.',
+      });
+    }
+    const script = vpnConfig.wireguardWizardStage4Script(
+      vpnConfig.billingTunnelHost(wg),
+      vpnConfig.mikrotikTunnelHost(wg),
+      wg.radius_nas_secret,
+    );
+    res.json({
+      success: true,
+      script_v7: script,
+      script,
+      radius_secret_set: Boolean(wg.radius_nas_secret),
+    });
+  } catch (error) {
+    sendError(res, error, 'Gagal membuat script Tahap 4.');
   }
 });
 

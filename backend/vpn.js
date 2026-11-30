@@ -364,6 +364,65 @@ function parsePingMs(output) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function parsePingSummary(output) {
+  const text = String(output || '');
+  const lossMatch = /(\d+(?:\.\d+)?)% packet loss/i.exec(text);
+  const packetLoss = lossMatch ? Number(lossMatch[1]) : 100;
+  const times = [...text.matchAll(/time[=<]([0-9]+(?:[.,][0-9]+)?)\s*ms/gi)]
+    .map((match) => Number(match[1].replace(',', '.')))
+    .filter((ms) => Number.isFinite(ms));
+  const latencyMs = times.length
+    ? Math.round((times.reduce((sum, ms) => sum + ms, 0) / times.length) * 10) / 10
+    : null;
+  return { packetLoss, latencyMs };
+}
+
+async function detectVpsPublicIp(runFn = defaultRun) {
+  const fromEnv = String(process.env.BILLING_PUBLIC_IP || '').trim();
+  if (PING_HOST_RE.test(fromEnv)) {
+    return fromEnv;
+  }
+  const result = await runFn('curl', ['-sS', '--max-time', '4', 'ifconfig.me'], { timeout: 6000 });
+  const ip = String(result.stdout || '').trim();
+  return PING_HOST_RE.test(ip) ? ip : '';
+}
+
+function buildWireguardWizardView(profiles, vpsPublicIp = '') {
+  const wg = profiles?.wireguard || null;
+  let vpsPublicKey = '';
+  if (wg?.private_key) {
+    try {
+      vpsPublicKey = vpnConfig.derivePublicKey(wg.private_key);
+    } catch {
+      vpsPublicKey = '';
+    }
+  }
+  const billingAddress = wg?.address || '10.10.99.2/24';
+  return {
+    stage2_done: Boolean(wg?.wizard_stage2_saved),
+    stage3_unlocked: Boolean(wg?.wizard_stage2_saved),
+    stage4_unlocked: Boolean(wg?.wizard_ping_ok),
+    wizard_router_name: wg?.wizard_router_name || '',
+    wizard_mikrotik_address: wg?.wizard_mikrotik_address || vpnConfig.mikrotikTunnelIpFromBilling(billingAddress),
+    mikrotik_tunnel_suggest: vpnConfig.mikrotikTunnelIpFromBilling(billingAddress),
+    listen_port: Number(wg?.listen_port) || vpnConfig.WG_CLIENT_DEFAULT_LISTEN_PORT,
+    hub_chr: wg?.wizard_hub_chr !== false,
+    endpoint: wg?.endpoint || '',
+    address: billingAddress,
+    allowed_ips: wg?.allowed_ips || '10.10.99.0/24',
+    mtu: wg?.mtu || 1380,
+    vps_public_key: vpsPublicKey,
+    vps_public_ip: wg?.vps_public_endpoint || vpsPublicIp || '',
+    vps_listen_port: Number(wg?.listen_port) || vpnConfig.WG_CLIENT_DEFAULT_LISTEN_PORT,
+    vps_tunnel_ip: vpnConfig.billingTunnelHost(wg || { address: billingAddress }),
+    mikrotik_tunnel_ip: vpnConfig.mikrotikTunnelHost(wg || { address: billingAddress, wizard_mikrotik_address: '' }),
+    subnet: vpnConfig.wireguardSubnetFromProfile(wg || { address: billingAddress, allowed_ips: '10.10.99.0/24' }),
+    radius_secret_set: Boolean(wg?.radius_nas_secret),
+    chr_public_key_set: Boolean(wg?.server_public_key),
+    private_key_set: Boolean(wg?.private_key),
+  };
+}
+
 function formatByteCount(value) {
   const bytes = Number(value);
   if (!Number.isFinite(bytes)) {
@@ -719,6 +778,66 @@ function createVpnService(overrides = {}) {
   }
 
   // Dua ping sekaligus. Target hanya dari konfigurasi/interface, dan hanya argv yang lolos validasi.
+  async function syncClientWireguardFirewallUp() {
+    const exec = async (file, args, opts) => {
+      const result = await (isRoot ? run(file, args, opts) : runPriv(file, args, opts));
+      return { ok: result.ok, stdout: result.stdout, stderr: result.stderr };
+    };
+    const readText = (file) => {
+      try {
+        return fs.readFileSync(file, 'utf8');
+      } catch {
+        return '';
+      }
+    };
+    const writeText = (file, content) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, content, { mode: 0o600 });
+    };
+    await vpnConfig.syncClientWireguardFirewall('up', { readText, writeText }, exec);
+  }
+
+  async function testWireguardWizardConnection(profile) {
+    const mikrotikIp = vpnConfig.mikrotikTunnelHost(profile || {});
+    if (!isSafePingTarget(mikrotikIp)) {
+      return {
+        connected: false,
+        handshake: 'belum',
+        latencyMs: null,
+        packetLoss: 100,
+        message: 'IP tunnel MikroTik belum valid. Selesaikan Tahap 2.',
+      };
+    }
+    const dump = await runPriv('wg', ['show', INTERFACES.wireguard, 'dump'], { timeout: 8000 });
+    const row = dump.ok ? parseWgDump(dump.stdout) : null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const handshakeAge = row?.latest_handshake ? Math.max(0, nowSec - row.latest_handshake) : null;
+    const handshakeFresh = handshakeAge !== null && handshakeAge <= HANDSHAKE_FRESH_SECONDS;
+    const rxOk = Boolean(row && row.rx_bytes > 0);
+    const ping = await run('ping', ['-c', '3', '-W', '2', mikrotikIp], { timeout: 12000 });
+    const summary = parsePingSummary(ping.stdout);
+    const pingOk = ping.ok && summary.packetLoss < 100;
+    const connected = Boolean(handshakeFresh && rxOk && pingOk);
+    let message;
+    if (connected) {
+      message = `Tersambung. Handshake ${handshakeAge} dtk lalu, ping ~${summary.latencyMs ?? '-'} ms.`;
+    } else if (!handshakeFresh) {
+      message = 'Belum ada handshake WireGuard. Terapkan script Tahap 3 di MikroTik dan buka UDP di firewall cloud.';
+    } else if (!pingOk) {
+      message = 'Handshake ada, tetapi ping ke IP tunnel MikroTik gagal. Periksa route dan allowed-address.';
+    } else {
+      message = 'Belum terhubung penuh. Periksa kunci publik kedua sisi.';
+    }
+    return {
+      connected,
+      handshake: handshakeAge === null ? 'belum' : `${handshakeAge} dtk lalu`,
+      latencyMs: summary.latencyMs,
+      packetLoss: summary.packetLoss,
+      rx_bytes: row?.rx_bytes || 0,
+      message,
+    };
+  }
+
   async function measurePing(protocol, profile, activeIp) {
     if (!protocol) {
       return emptyPing();
@@ -1140,7 +1259,7 @@ function createVpnService(overrides = {}) {
   return {
     getStatus, connect, disconnect, restart, applyConfig, applyServer, syncServer, controlServer, getServerStatus,
     applySstpServer, syncSstpServer, controlSstpServer, getSstpServerStatus,
-    toolsInfo, measurePing, isRoot,
+    toolsInfo, measurePing, testWireguardWizardConnection, syncClientWireguardFirewallUp, isRoot,
   };
 }
 
@@ -1226,9 +1345,17 @@ function publicProfiles(profiles, deps = {}) {
       allowed_ips: wg.allowed_ips,
       keepalive: wg.keepalive,
       mtu: wg.mtu || '',
+      listen_port: wg.listen_port || '',
       public_key: publicKey,
       private_key_set: Boolean(wg.private_key),
       preshared_key_set: Boolean(wg.preshared_key),
+      wizard_stage2_saved: Boolean(wg.wizard_stage2_saved),
+      wizard_ping_ok: Boolean(wg.wizard_ping_ok),
+      wizard_router_name: wg.wizard_router_name || '',
+      wizard_mikrotik_address: wg.wizard_mikrotik_address || '',
+      wizard_hub_chr: wg.wizard_hub_chr !== false,
+      vps_public_endpoint: wg.vps_public_endpoint || '',
+      radius_secret_set: Boolean(wg.radius_nas_secret),
     };
   }
   const ovpn = profiles.openvpn;
@@ -1900,6 +2027,9 @@ module.exports = {
   publicPingTarget,
   tunnelPingTarget,
   parsePingMs,
+  parsePingSummary,
+  detectVpsPublicIp,
+  buildWireguardWizardView,
   presentTraffic,
   emptyPing,
   vpnFailedProtocols,

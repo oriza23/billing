@@ -7,6 +7,7 @@ import api from './api/axios.js'
 import { fireError, fireSuccess } from './swals.js'
 import VpnServer from './VpnServer.jsx'
 import VpnChrNas from './VpnChrNas.jsx'
+import WireGuardWizard from './WireGuardWizard.jsx'
 
 const API = '/sistem/vpn'
 const LIVE_POLL_MS = 2000
@@ -860,6 +861,17 @@ function VpnConfig() {
         )}
 
         {tab === 'wireguard' && (
+          <WireGuardWizard
+            onConfigChanged={async () => {
+              const response = await api.get(`${API}/config`)
+              applyProfiles(response.data?.profiles)
+            }}
+          />
+        )}
+
+        {tab === 'wireguard' && (
+          <details className="mt-6">
+            <summary className="cursor-pointer text-sm font-bold text-slate-700 dark:text-gray-200">Form WireGuard lanjutan</summary>
           <div className="mt-5 grid gap-4 md:grid-cols-2">
             <Field label="Endpoint CHR (IP/Domain:Port)" hint="Contoh: chr.contoh.net:51820">
               <input className={INPUT_CLASS} value={form.endpoint} onChange={(e) => setField('wireguard', 'endpoint', e.target.value)} placeholder="203.0.113.10:51820" required spellCheck={false} />
@@ -933,6 +945,7 @@ function VpnConfig() {
               <input className={INPUT_CLASS} type="number" min="1280" max="1500" value={form.mtu} onChange={(e) => setField('wireguard', 'mtu', e.target.value)} placeholder="1380" />
             </Field>
           </div>
+          </details>
         )}
 
         {tab === 'openvpn' && (

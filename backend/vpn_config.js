@@ -1179,7 +1179,11 @@ function scriptResponse({ v6 = null, v7 = null, notes = [] }) {
 }
 
 function wireguardScriptBundle(server, peer) {
-  const notes = ['WireGuard hanya tersedia di RouterOS v7 (7.x) ke atas.'];
+  const notes = [
+    'WireGuard hanya tersedia di RouterOS v7 (7.x) ke atas.',
+    'Setelah tempel, cek: /interface wireguard peers print detail — kolom current-endpoint-address harus terisi dan last-handshake tidak 0.',
+    'Buka UDP listen-port server (51820) di firewall cloud/VPS (security group), bukan hanya UFW di billing.',
+  ];
   if (!peer.private_key) {
     notes.push('Private key router belum tersimpan. Ganti ISI_PRIVATE_KEY_ROUTER dengan private key perangkat sebelum menempel.');
   }
@@ -1696,6 +1700,8 @@ function renderWgServer(server, peers) {
 
 // WireGuard client untuk RouterOS v7 (WireGuard tidak ada di v6). Allowed-address memakai subnet
 // tunnel supaya seluruh subnet VPN/RADIUS lewat terowongan; persistent-keepalive 25 detik agar NAT tetap terbuka.
+const MIKROTIK_WG_LISTEN_PORT = 13231;
+
 function renderMikrotikScript(server, peer) {
   const serverNet = assertServerAddress(server.address);
   const peerNet = parseCidr(peer.address, { minPrefix: 32 });
@@ -1704,17 +1710,33 @@ function renderMikrotikScript(server, peer) {
   const serverIp = formatIPv4(serverNet.ip);
   const privateKey = peer.private_key || 'ISI_PRIVATE_KEY_ROUTER';
   const psk = peer.preshared_key ? ` preshared-key="${peer.preshared_key}"` : '';
+  const wgComment = 'Auto by Billing';
+  const peerHost = server.public_endpoint;
+  const listenPort = server.listen_port;
   const lines = [
     '# RANIAH Billing - WireGuard client. WAJIB RouterOS v7 (7.x) ke atas. Tempel di terminal MikroTik.',
     `# Router: ${peer.name}`,
-    `# Server: ${server.public_endpoint}:${server.listen_port}  tunnel ${server.address}`,
-    `/interface wireguard add name=wg-raniah listen-port=13231 mtu=${server.mtu} private-key="${privateKey}" comment="Auto by Billing"`,
-    `/ip address add address=${routerAddress} interface=wg-raniah comment="Auto by Billing"`,
-    `/interface wireguard peers add interface=wg-raniah name=billing public-key="${server.public_key}" endpoint-address=${server.public_endpoint} endpoint-port=${server.listen_port} allowed-address=${subnet} persistent-keepalive=25s${psk} comment="Auto by Billing"`,
+    `# Server: ${peerHost}:${listenPort}  tunnel ${server.address}`,
+    ':do { /interface wireguard peers remove [find where interface=wg-raniah] } on-error={}',
+    ':do { /interface wireguard remove [find where name=wg-raniah] } on-error={}',
+    ':do { /ip address remove [find where interface=wg-raniah] } on-error={}',
+    ':do { /ip route remove [find where comment~"Auto by Billing: subnet VPN"] } on-error={}',
+    `:do { /ip firewall filter remove [find where comment="${wgComment}: WireGuard"] } on-error={}`,
+    `/interface wireguard add name=wg-raniah listen-port=${MIKROTIK_WG_LISTEN_PORT} mtu=${server.mtu} private-key="${privateKey}" comment="${wgComment}"`,
+    '/interface enable [find where name=wg-raniah]',
+    `/ip address add address=${routerAddress} interface=wg-raniah comment="${wgComment}"`,
+    `/interface wireguard peers add interface=wg-raniah public-key="${server.public_key}" endpoint-address=${peerHost} endpoint-port=${listenPort} allowed-address=${subnet} persistent-keepalive=25s${psk} comment="${wgComment}"`,
     `/ip route add dst-address=${subnet} gateway=wg-raniah comment="Auto by Billing: subnet VPN/RADIUS"`,
-    ...renderRadiusClientLines(serverIp, formatIPv4(peerNet.ip), peer),
-    '',
+    `:do { /ip firewall filter add chain=input action=accept protocol=udp src-address=${peerHost} dst-port=${MIKROTIK_WG_LISTEN_PORT} comment="${wgComment}: WireGuard" place-before=0 } on-error={ :do { /ip firewall filter add chain=input action=accept protocol=udp src-address=${peerHost} dst-port=${MIKROTIK_WG_LISTEN_PORT} comment="${wgComment}: WireGuard" } on-error={} }`,
   ];
+  lines.push(
+    `:do { /ip firewall filter add chain=output action=accept protocol=udp dst-address=${peerHost} dst-port=${listenPort} comment="${wgComment}: WireGuard" place-before=0 } on-error={ :do { /ip firewall filter add chain=output action=accept protocol=udp dst-address=${peerHost} dst-port=${listenPort} comment="${wgComment}: WireGuard" } on-error={} }`,
+    `:do { /ip firewall filter add chain=forward action=accept in-interface=wg-raniah comment="${wgComment}: WG forward" place-before=0 } on-error={}`,
+    `:do { /ip firewall filter add chain=forward action=accept out-interface=wg-raniah comment="${wgComment}: WG forward" place-before=0 } on-error={}`,
+    ':put "RANIAH WireGuard: cek /interface wireguard peers print detail (last-handshake harus terisi dalam ~30 dtk)"',
+  );
+  const radius = renderRadiusClientLines(serverIp, formatIPv4(peerNet.ip), peer);
+  lines.push(...radius, '');
   return lines.join('\n');
 }
 
@@ -1903,6 +1925,7 @@ async function syncServerFirewall(mode, deps, exec) {
     const detail = (subnet.stderr || subnet.stdout || '').trim().slice(0, 200);
     throw cycleError(500, `ufw gagal mengizinkan subnet ${spec.network}${detail ? `: ${detail}` : ''}.`);
   }
+  await exec('sysctl', ['-w', 'net.ipv4.ip_forward=1'], { timeout: 5000 });
   writeText(PATHS.wgServerUfw, `${portRule}\nfrom ${spec.network}\n`);
 }
 

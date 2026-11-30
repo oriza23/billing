@@ -1697,6 +1697,11 @@ test('wg server: subnet, alokasi IP peer, conf tanpa PostUp, script RouterOS', (
   assert.match(script, /\/ip route add dst-address=10\.220\.0\.0\/24 gateway=wg-raniah/);
   assert.match(script, /^# .*RouterOS v7/m);
   assert.match(script, /endpoint-address=vpn\.contoh\.net endpoint-port=51820/);
+  assert.doesNotMatch(script, /endpoint="/);
+  assert.doesNotMatch(script, /name=billing/);
+  assert.match(script, /\/interface enable \[find where name=wg-raniah\]/);
+  assert.match(script, /src-address=vpn\.contoh\.net/);
+  assert.match(script, /chain=output action=accept protocol=udp dst-address=vpn\.contoh\.net dst-port=51820/);
   assert.match(script, /address=10\.220\.0\.2\/24/);
   assert.match(script, /comment="Auto by Billing"/);
   assert.match(script, /\/radius add service=ppp,hotspot address=10\.220\.0\.1 secret="Abcd1234SecretValue1234" timeout=3000ms src-address=10\.220\.0\.2 comment="Auto by Billing"/);
